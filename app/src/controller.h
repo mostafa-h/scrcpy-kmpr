@@ -72,4 +72,12 @@ void
 sc_controller_resize_display(struct sc_controller *controller,
                              uint16_t width, uint16_t height);
 
+// Thread-safe snapshot of the number of messages currently queued, waiting
+// to be sent. Producers can use this to detect a growing backlog (e.g. the
+// controller thread stalled on a blocking send) and back off instead of
+// continuing to enqueue events that will just add to the delay once the
+// backlog drains.
+size_t
+sc_controller_get_queue_size(struct sc_controller *controller);
+
 #endif

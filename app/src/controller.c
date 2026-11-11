@@ -125,6 +125,14 @@ sc_controller_push_msg(struct sc_controller *controller,
     return pushed;
 }
 
+size_t
+sc_controller_get_queue_size(struct sc_controller *controller) {
+    sc_mutex_lock(&controller->mutex);
+    size_t size = sc_vecdeque_size(&controller->queue);
+    sc_mutex_unlock(&controller->mutex);
+    return size;
+}
+
 void
 sc_controller_resize_display(struct sc_controller *controller,
                              uint16_t width, uint16_t height) {

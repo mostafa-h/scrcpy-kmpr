@@ -124,6 +124,7 @@ const struct scrcpy_options scrcpy_options_default = {
     .flex_display = false,
     .ignore_video_encoder_constraints = false,
     .update_terminal_title = true,
+    .fps_mapping_path = NULL,
 };
 
 enum sc_orientation

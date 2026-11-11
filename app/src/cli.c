@@ -112,6 +112,7 @@ enum {
     OPT_IGNORE_VIDEO_ENCODER_CONSTRAINTS,
     OPT_NO_TERMINAL_TITLE,
     OPT_HWDEC,
+    OPT_FPS_MAPPING,
 };
 
 struct sc_option {
@@ -408,6 +409,15 @@ static const struct sc_option options[] = {
         .longopt = "force-adb-forward",
         .text = "Do not attempt to use \"adb reverse\" to connect to the "
                 "device.",
+    },
+    {
+        .longopt_id = OPT_FPS_MAPPING,
+        .longopt = "fps-mapping",
+        .argdesc = "file",
+        .text = "Load a keyboard/mouse mapping configuration from the "
+                "given JSON file.\n"
+                "If not set, scrcpy looks for \"fps_mapping.json\" next to "
+                "the executable.",
     },
     {
         .shortopt = 'G',
@@ -2713,6 +2723,9 @@ parse_args_with_getopt(struct scrcpy_cli_args *args, int argc, char *argv[],
                 break;
             case OPT_PUSH_TARGET:
                 opts->push_target = optarg;
+                break;
+            case OPT_FPS_MAPPING:
+                opts->fps_mapping_path = optarg;
                 break;
             case OPT_PREFER_TEXT:
                 if (opts->key_inject_mode != SC_KEY_INJECT_MODE_MIXED) {

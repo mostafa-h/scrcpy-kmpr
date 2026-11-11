@@ -3,16 +3,105 @@
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string.h>
 #include <SDL3/SDL.h>
 
 #include "android/input.h"
 #include "android/keycodes.h"
 #include "events.h"
+#include "fps_mapper.h"
+#include "radial_menu_mapper.h"
+#include <SDL3/SDL.h>
+#include "fps_pipe_server.h"
+#include "key_cycle_mapper.h"
+#include "touch_mapper.h"
 #include "input_events.h"
+#include "movement_mapper.h"
 #include "screen.h"
 #include "shortcut_mod.h"
 #include "util/log.h"
 #include "util/sdl.h"
+
+/* -----------------------------------------------------------------------
+ * Internal: apply a parsed sc_mapping_config to all mapper instances.
+ *
+ * Called at startup (from sc_input_manager_init) and on hot-reload
+ * (from sc_input_manager_load_profile).  Both paths hold profile_mutex
+ * before calling, except during init where the pipe thread isn't running
+ * yet.
+ *
+ * Caller must ensure FPS mode is disabled before calling so no mapper
+ * is mid-flight.
+ * --------------------------------------------------------------------- */
+static void
+apply_mappers(struct sc_input_manager  *im,
+              struct sc_controller     *controller,
+              struct sc_screen         *screen,
+              const sc_mapping_config  *cfg,
+              bool                      fps_allowed) {
+    const sc_global_settings *gs = &cfg->settings;
+    const sc_cfg_mode_toggle *mt = cfg->mode_toggle_set
+                                   ? &cfg->mode_toggle : NULL;
+
+    size_t n_movements, n_radials, n_touches;
+    const sc_cfg_movement    *mvs =
+        sc_mapping_config_get_movements(cfg, &n_movements);
+    const sc_cfg_radial_menu *rms =
+        sc_mapping_config_get_radial_menus(cfg, &n_radials);
+    const sc_cfg_touch       *tcs =
+        sc_mapping_config_get_touches(cfg, &n_touches);
+
+    sc_fps_mapper_init(&im->fps_mapper, controller,
+                       screen, gs, mt, fps_allowed);
+
+    sc_movement_mapper_init(&im->movement_mapper, controller,
+                            screen, &im->fps_mapper,
+                            (n_movements > 0) ? &mvs[0] : NULL);
+    sc_fps_mapper_set_movement_peer(&im->fps_mapper, &im->movement_mapper);
+
+    im->radial_menu_mapper_count = 0;
+    if (n_radials == 0) {
+        sc_radial_menu_mapper_init(&im->radial_menu_mappers[0],
+                                   controller, screen,
+                                   &im->fps_mapper, NULL);
+        sc_fps_mapper_add_radial_peer(&im->fps_mapper,
+                                      &im->radial_menu_mappers[0]);
+        im->radial_menu_mapper_count = 1;
+    } else {
+        unsigned limit = (unsigned) n_radials;
+        if (limit > SC_FPS_MAPPER_MAX_RADIAL_MENUS) {
+            LOGW("[input_manager] config has %u radial menus but max is %d; "
+                 "extra entries ignored",
+                 limit, SC_FPS_MAPPER_MAX_RADIAL_MENUS);
+            limit = SC_FPS_MAPPER_MAX_RADIAL_MENUS;
+        }
+        for (unsigned i = 0; i < limit; i++) {
+            sc_radial_menu_mapper_init(&im->radial_menu_mappers[i],
+                                       controller, screen,
+                                       &im->fps_mapper, &rms[i]);
+            sc_fps_mapper_add_radial_peer(&im->fps_mapper,
+                                          &im->radial_menu_mappers[i]);
+        }
+        im->radial_menu_mapper_count = limit;
+    }
+
+    sc_touch_mapper_init(&im->touch_mapper, controller,
+                         screen, &im->fps_mapper,
+                         (n_touches > 0) ? tcs : NULL, n_touches);
+    sc_fps_mapper_set_touch_peer(&im->fps_mapper, &im->touch_mapper);
+
+    size_t n_cycles;
+    const sc_cfg_key_cycle *kcs =
+        sc_mapping_config_get_key_cycles(cfg, &n_cycles);
+    sc_key_cycle_mapper_init(&im->key_cycle_mapper, controller,
+                             screen, &im->fps_mapper,
+                             (n_cycles > 0) ? kcs : NULL, n_cycles);
+    sc_fps_mapper_set_key_cycle_peer(&im->fps_mapper, &im->key_cycle_mapper);
+
+    sc_fps_mapper_set_disable_cb(&im->fps_mapper,
+        (void (*)(void *)) sc_movement_mapper_release,
+        &im->movement_mapper);
+}
 
 void
 sc_input_manager_init(struct sc_input_manager *im,
@@ -49,6 +138,73 @@ sc_input_manager_init(struct sc_input_manager *im,
     im->next_sequence = 1; // 0 is reserved for SC_SEQUENCE_INVALID
 
     im->disconnected = false;
+
+    /* Mutex protecting mapper state during pipe-thread hot-reload */
+    im->profile_mutex = SDL_CreateMutex();
+    if (!im->profile_mutex) {
+        LOGE("[input_manager] could not create profile mutex: %s",
+             SDL_GetError());
+    }
+
+    /* ------------------------------------------------------------------
+     * Load fps_mapping.json exactly once during startup.
+     *
+     * Three cases:
+     *
+     *  A. No config path given (params->mapping_config_path == NULL):
+     *       fps_allowed = true  — FPS mode works using compiled-in defaults.
+     *       No JSON is ever read.
+     *
+     *  B. Config path given and loaded successfully:
+     *       fps_allowed = true  — FPS mode works using parsed values.
+     *       JSON is freed before returning; never touched again.
+     *
+     *  C. Config path given but load failed (file missing, bad JSON, …):
+     *       fps_allowed = false — FPS mode is permanently disabled.
+     *       scrcpy continues running normally; F8 has no effect.
+     *
+     * After sc_mapping_config_destroy() all JSON memory is freed.
+     * The runtime modules hold only plain C values copied during init.
+     * ------------------------------------------------------------------ */
+    sc_mapping_config cfg;
+    sc_mapping_config_init(&cfg);
+
+    /*
+     * fps_allowed: true when FPS mode may be activated.
+     * Starts true; set to false only on an explicit load failure.
+     */
+    bool fps_allowed = true;
+
+    if (params->mapping_config_path) {
+        bool ok = sc_mapping_parser_load(params->mapping_config_path, &cfg);
+        if (!ok) {
+            LOGE("[input_manager] \"%s\" could not be loaded — "
+                 "FPS Mapping Mode is DISABLED. "
+                 "Fix the config file and restart scrcpy to re-enable it.",
+                 params->mapping_config_path);
+            fps_allowed = false;
+        } else {
+            LOGI("[input_manager] config loaded from \"%s\"",
+                 params->mapping_config_path);
+        }
+    }
+    /* Case A: no path given — fps_allowed stays true, cfg holds defaults */
+
+    if (params->controller) {
+        apply_mappers(im, params->controller, params->screen,
+                      &cfg, fps_allowed);
+    }
+
+    /* Config structs have been copied into each mapper.
+     * JSON memory is freed here.  No runtime module ever reads JSON again. */
+    sc_mapping_config_destroy(&cfg);
+
+    /* Start the IPC pipe server on a background thread.
+     * This is a no-op on non-Windows platforms. */
+    if (!sc_fps_pipe_server_start(&im->pipe_server, im)) {
+        LOGW("[input_manager] pipe server could not start; "
+             "runtime config reload will not be available");
+    }
 }
 
 static void
@@ -1164,8 +1320,88 @@ sc_input_manager_on_device_disconnected(struct sc_input_manager *im) {
 }
 
 void
+sc_input_manager_destroy(struct sc_input_manager *im) {
+    sc_fps_pipe_server_stop(&im->pipe_server);
+    if (im->profile_mutex) {
+        SDL_DestroyMutex(im->profile_mutex);
+        im->profile_mutex = NULL;
+    }
+}
+
+bool
+sc_input_manager_load_profile(struct sc_input_manager *im,
+                              const char              *path,
+                              char                    *reason_out,
+                              size_t                   reason_size) {
+    if (!im->controller) {
+        snprintf(reason_out, reason_size, "no controller available");
+        return false;
+    }
+
+    /* Parse the new config before touching any live mapper state */
+    sc_mapping_config cfg;
+    sc_mapping_config_init(&cfg);
+
+    if (!sc_mapping_parser_load(path, &cfg)) {
+        snprintf(reason_out, reason_size,
+                 "failed to parse \"%s\"", path);
+        sc_mapping_config_destroy(&cfg);
+        return false;
+    }
+
+    /*
+     * Hold the mutex while tearing down and reinitialising mappers.
+     * sc_input_manager_handle_event also acquires this on the SDL thread
+     * so no event is processed mid-reload.
+     */
+    SDL_LockMutex(im->profile_mutex);
+
+    /*
+     * Disable FPS mode cleanly: releases all active touches, lifts the
+     * camera finger, clears free-cursor state.  This ensures Android sees
+     * clean UP events before we reconfigure the mappers.
+     */
+    /* Release all active touches before reinitialising mappers.
+     * This ensures Android sees clean UP events regardless of state. */
+    if (im->fps_mapper.state != SC_FPS_STATE_INACTIVE) {
+        sc_touch_mapper_release_all(&im->touch_mapper);
+        sc_key_cycle_mapper_release_all(&im->key_cycle_mapper);
+        for (unsigned i = 0; i < im->radial_menu_mapper_count; i++) {
+            sc_radial_menu_mapper_release(&im->radial_menu_mappers[i]);
+        }
+        sc_movement_mapper_release(&im->movement_mapper);
+    }
+
+    /* Reset peer count so add_radial_peer starts from zero */
+    im->fps_mapper.radial_peer_count = 0;
+
+    /* Apply new config */
+    apply_mappers(im, im->controller, im->screen, &cfg, true);
+
+    SDL_UnlockMutex(im->profile_mutex);
+
+    sc_mapping_config_destroy(&cfg);
+
+    LOGI("[input_manager] profile loaded: \"%s\"", path);
+    snprintf(reason_out, reason_size, "ok");
+    return true;
+}
+
+void
 sc_input_manager_handle_event(struct sc_input_manager *im,
                               const SDL_Event *event) {
+    /*
+     * Phase-1 FPS mapper gets first refusal on every event.
+     * Hold profile_mutex so a concurrent load-profile command on the
+     * pipe thread cannot reinitialise mapper state mid-dispatch.
+     */
+    if (im->controller) {
+        if (im->profile_mutex) SDL_LockMutex(im->profile_mutex);
+        bool consumed = sc_fps_mapper_handle_event(&im->fps_mapper, event);
+        if (im->profile_mutex) SDL_UnlockMutex(im->profile_mutex);
+        if (consumed) return;
+    }
+
     switch (event->type) {
         case SDL_EVENT_TEXT_INPUT:
             sc_input_manager_process_text_input(im, &event->text);

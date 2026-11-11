@@ -373,6 +373,8 @@ struct scrcpy_options {
     bool flex_display;
     bool ignore_video_encoder_constraints;
     bool update_terminal_title;
+
+    const char *fps_mapping_path;  // NULL = use default fps_mapping.json
 };
 
 extern const struct scrcpy_options scrcpy_options_default;

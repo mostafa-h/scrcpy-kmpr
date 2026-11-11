@@ -150,6 +150,8 @@ struct sc_screen_params {
 
     bool fullscreen;
     bool start_fps_counter;
+
+    const char *fps_mapping_path; // NULL = use default fps_mapping.json
 };
 
 // initialize screen, create window, renderer and texture (window is hidden)

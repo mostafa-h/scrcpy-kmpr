@@ -691,6 +691,20 @@ sc_screen_init(struct sc_screen *screen,
         goto error_destroy_texture;
     }
 
+    char default_fps_mapping_path[512];
+    const char *mapping_config_path;
+    if (params->fps_mapping_path) {
+        // Explicit path passed via --fps-mapping
+        mapping_config_path = params->fps_mapping_path;
+    } else {
+        // Fall back to fps_mapping.json next to the executable
+        const char *base = SDL_GetBasePath();  // exe's directory, trailing slash
+        snprintf(default_fps_mapping_path, sizeof(default_fps_mapping_path),
+                 "%sfps_mapping.json", base ? base : "");
+        SDL_free((void *) base);
+        mapping_config_path = default_fps_mapping_path;
+    }
+
     struct sc_input_manager_params im_params = {
         .controller = params->controller,
         .fp = params->fp,
@@ -703,6 +717,7 @@ sc_screen_init(struct sc_screen *screen,
         .legacy_paste = params->legacy_paste,
         .clipboard_autosync = params->clipboard_autosync,
         .shortcut_mods = params->shortcut_mods,
+        .mapping_config_path = mapping_config_path,
     };
 
     sc_input_manager_init(&screen->im, &im_params);

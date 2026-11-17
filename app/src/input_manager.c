@@ -3,7 +3,6 @@
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
-#include <string.h>
 #include <SDL3/SDL.h>
 
 #include "android/input.h"
@@ -11,7 +10,6 @@
 #include "events.h"
 #include "fps_mapper.h"
 #include "radial_menu_mapper.h"
-#include <SDL3/SDL.h>
 #include "fps_pipe_server.h"
 #include "key_cycle_mapper.h"
 #include "touch_mapper.h"
@@ -40,24 +38,48 @@ apply_mappers(struct sc_input_manager  *im,
               const sc_mapping_config  *cfg,
               bool                      fps_allowed) {
     const sc_global_settings *gs = &cfg->settings;
-    const sc_cfg_mode_toggle *mt = cfg->mode_toggle_set
-                                   ? &cfg->mode_toggle : NULL;
 
     size_t n_movements, n_radials, n_touches;
-    const sc_cfg_movement    *mvs =
-        sc_mapping_config_get_movements(cfg, &n_movements);
+    sc_mapping_config_get_movements(cfg, &n_movements);
     const sc_cfg_radial_menu *rms =
         sc_mapping_config_get_radial_menus(cfg, &n_radials);
     const sc_cfg_touch       *tcs =
         sc_mapping_config_get_touches(cfg, &n_touches);
 
+    /* The FPS on/off key (formerly "mode toggle", F8) is now the activation
+     * key of the "fps" layer; the config parser has already folded a
+     * CZN_MODE_TOGGLE entry into cfg->layers. */
+    /* Release the previous layer table (profile reload); on first use the
+     * pointer was set to NULL by sc_input_manager_init, so this is a no-op. */
+    sc_fps_mapper_destroy(&im->fps_mapper);
     sc_fps_mapper_init(&im->fps_mapper, controller,
-                       screen, gs, mt, fps_allowed);
+                       screen, gs, &cfg->layers, fps_allowed);
 
+    /*
+     * Movement: ONE movement mapper instance, ONE movement mapping per layer.
+     *
+     * For each layer only the first movement mapping of that layer is used;
+     * further ones are ignored and a warning is logged (see
+     * sc_mapping_config_select_layer_movement).  A layer without a movement
+     * mapping simply has none.
+     *
+     * Exception, unchanged from before: when the config contains no movement
+     * mapping at all, the FPS layer falls back to the built-in default
+     * movement.  Other layers never get a default.
+     */
     sc_movement_mapper_init(&im->movement_mapper, controller,
-                            screen, &im->fps_mapper,
-                            (n_movements > 0) ? &mvs[0] : NULL);
+                            screen, &im->fps_mapper, NULL);
     sc_fps_mapper_set_movement_peer(&im->fps_mapper, &im->movement_mapper);
+    for (unsigned layer = 0; layer < cfg->layers.count; layer++) {
+        const sc_cfg_movement *mv =
+            sc_mapping_config_select_layer_movement(cfg,
+                                                    (sc_mapping_layer) layer);
+        bool use_defaults = !mv && n_movements == 0 &&
+                            layer == SC_MAPPING_LAYER_FPS;
+        sc_fps_mapper_set_layer_movement(&im->fps_mapper,
+                                         (sc_mapping_layer) layer,
+                                         mv, use_defaults);
+    }
 
     im->radial_menu_mapper_count = 0;
     if (n_radials == 0) {
@@ -98,9 +120,11 @@ apply_mappers(struct sc_input_manager  *im,
                              (n_cycles > 0) ? kcs : NULL, n_cycles);
     sc_fps_mapper_set_key_cycle_peer(&im->fps_mapper, &im->key_cycle_mapper);
 
-    sc_fps_mapper_set_disable_cb(&im->fps_mapper,
-        (void (*)(void *)) sc_movement_mapper_release,
-        &im->movement_mapper);
+    /*
+     * No disable callback needed: the movement mapper is a registered peer,
+     * so fps_mapper tears down its joystick state itself (see
+     * fps_mapper_release_layer_inputs).
+     */
 }
 
 void
@@ -138,6 +162,12 @@ sc_input_manager_init(struct sc_input_manager *im,
     im->next_sequence = 1; // 0 is reserved for SC_SEQUENCE_INVALID
 
     im->disconnected = false;
+
+    /* The fps mapper owns a heap table (its layers).  Start from a known
+     * empty state: apply_mappers() may not run at all (no controller), and
+     * on its first run it releases whatever the pointer holds. */
+    im->fps_mapper.layers      = NULL;
+    im->fps_mapper.layer_count = 0;
 
     /* Mutex protecting mapper state during pipe-thread hot-reload */
     im->profile_mutex = SDL_CreateMutex();
@@ -1321,11 +1351,12 @@ sc_input_manager_on_device_disconnected(struct sc_input_manager *im) {
 
 void
 sc_input_manager_destroy(struct sc_input_manager *im) {
-    sc_fps_pipe_server_stop(&im->pipe_server);
+    sc_fps_pipe_server_stop(&im->pipe_server);   /* no reload can run now */
     if (im->profile_mutex) {
         SDL_DestroyMutex(im->profile_mutex);
         im->profile_mutex = NULL;
     }
+    sc_fps_mapper_destroy(&im->fps_mapper);
 }
 
 bool
@@ -1363,13 +1394,8 @@ sc_input_manager_load_profile(struct sc_input_manager *im,
      */
     /* Release all active touches before reinitialising mappers.
      * This ensures Android sees clean UP events regardless of state. */
-    if (im->fps_mapper.state != SC_FPS_STATE_INACTIVE) {
-        sc_touch_mapper_release_all(&im->touch_mapper);
-        sc_key_cycle_mapper_release_all(&im->key_cycle_mapper);
-        for (unsigned i = 0; i < im->radial_menu_mapper_count; i++) {
-            sc_radial_menu_mapper_release(&im->radial_menu_mappers[i]);
-        }
-        sc_movement_mapper_release(&im->movement_mapper);
+    if (im->fps_mapper.state != SC_FPS_STATE_FREE_MOUSE) {
+        sc_fps_mapper_release_all_inputs(&im->fps_mapper);
     }
 
     /* Reset peer count so add_radial_peer starts from zero */

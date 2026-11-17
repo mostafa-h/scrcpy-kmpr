@@ -48,7 +48,7 @@ struct sc_key_cycle_mapper {
         unsigned            key_count;
         unsigned            selected;    /* index of current selection     */
         bool                touch_down;  /* is the touch currently active? */
-        sc_mapping_mode     mode;        /* only active when active_mode matches */
+        sc_mapping_layer     layer;        /* only active when active_layer matches */
     } instances[SC_KEY_CYCLE_MAPPER_MAX];
 
     unsigned instance_count;

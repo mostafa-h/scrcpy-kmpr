@@ -54,9 +54,9 @@ push_touch(struct sc_key_cycle_mapper         *km,
 
 static void
 select_item(struct sc_key_cycle_mapper *km, unsigned inst, unsigned new_idx) {
-    /* Mode gate: only fire if mappings_enabled and mode matches */
+    /* Layer gate: only fire if mappings_enabled and layer matches */
     if (km->fps_mapper->state != SC_FPS_STATE_ACTIVE ||
-            km->instances[inst].mode != km->fps_mapper->active_mode) {
+            km->instances[inst].layer != km->fps_mapper->active_layer) {
         return;
     }
     if (new_idx == km->instances[inst].selected && km->instances[inst].touch_down) {
@@ -137,7 +137,7 @@ sc_key_cycle_mapper_init(struct sc_key_cycle_mapper *km,
         km->instances[i].key_count  = cycles[i].key_count;
         km->instances[i].selected   = 0;
         km->instances[i].touch_down = false;
-        km->instances[i].mode       = cycles[i].mode;
+        km->instances[i].layer       = cycles[i].layer;
 
         for (unsigned k = 0; k < cycles[i].key_count; k++) {
             km->instances[i].keys[k] = cycles[i].keys[k];

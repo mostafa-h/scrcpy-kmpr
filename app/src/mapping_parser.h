@@ -47,6 +47,48 @@
  *
  *   (anything else)                 logged with category/type name, skipped
  *
+ * Layers
+ * ------
+ *
+ *   A top-level "layers" array (next to "settings" and "mappings") declares
+ *   the layers and the key that activates each one:
+ *
+ *     "layers": [
+ *       { "name": "fps",   "key": "Grave" },
+ *       { "name": "drive", "key": "Alt+1" },
+ *       { "name": "menu",  "key": "Ctrl+Shift+1" }
+ *     ]
+ *
+ *   "fps" (index 0) and "drive" always exist; any other valid name
+ *   ([A-Za-z0-9_-], up to 31 chars) adds a user-defined layer, up to
+ *   SC_MAX_USER_LAYERS of them (mapping_config.h; 5 by default).  Names are
+ *   unique: declaring a name twice replaces the first declaration.
+ *   An entry replaces the layer's default key.
+ *
+ *   Every layer key is a TOGGLE, and the application is always in exactly
+ *   one of two kinds of state: one layer active, or Free Mouse mode (no
+ *   layer active: normal mouse and keyboard behaviour, nothing mapped).
+ *   It starts in Free Mouse mode.
+ *
+ *     Free Mouse  + key of layer L        ->  layer L active
+ *     layer L     + key of layer L        ->  Free Mouse
+ *     layer L     + key of another layer M->  layer M active (directly)
+ *
+ *   Layer keys work in every state.  Activation keys must be keyboard keys
+ *   and unique; a duplicate is dropped (the later layer loses its key) with
+ *   a warning.
+ *
+ *   Default keys: "fps" = F8, "drive" = F2.  The classic CZN_MODE_TOGGLE
+ *   entry still works: it sets the "fps" key unless "layers" declares "fps".
+ *
+ *   CZN_TOUCH, CZN_MOVEMENT, CZN_RADIAL_MENU and CZN_KEY_CYCLE entries accept
+ *   an optional  "layer": "<name>"  (default "fps").  Only the active
+ *   layer's mappings are live; each layer has at most one movement mapping.
+ *   The "layers" array may appear before or after "mappings" in the file.
+ *
+ *   "mode" is a deprecated alias of "layer": still accepted, but it logs a
+ *   deprecation warning.  If an entry has both, "layer" takes precedence.
+ *
  * Input key string format
  * -----------------------
  *
@@ -56,12 +98,18 @@
  *     • A mouse button: "LeftButton", "RightButton", "MiddleButton",
  *                       "Button4", "Button5"
  *
- *   Modifier combos are expressed as an object:
- *     { "input": "Key_T", "mods": ["Ctrl"] }
- *   or as a plain string with no modifiers:
- *     "Key_T"
+ *   Modifier combos ("chords": one key plus modifiers held with it) can be
+ *   written three ways:
+ *     { "input": "Key_T", "mods": ["Ctrl"] }       object form
+ *     "Ctrl+Key_T",  "Ctrl+Shift+T",  "Alt+1"      chord string
+ *     "Key_T"                                       no modifiers
  *
- *   The parser accepts both forms wherever an input field appears.
+ *   In chord strings the modifier names are case-insensitive and the
+ *   "Key_" prefix is optional ("Grave" == "Key_Grave").  Modifiers: Shift,
+ *   Ctrl, Alt, Gui (also Super / Meta), and LeftX / RightX variants for one
+ *   specific side; the plain name means either side.
+ *
+ *   The parser accepts all forms wherever an input field appears.
  *
  * Error handling
  * --------------

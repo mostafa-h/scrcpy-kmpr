@@ -82,7 +82,7 @@ struct sc_radial_menu_mapper {
     float       touch_radius;
     float       mouse_sensitivity;
 
-    sc_mapping_mode mode;  /* only active when fps_mapper->active_mode matches */
+    sc_mapping_layer layer;  /* only active when fps_mapper->active_layer matches */
 
     bool  active;       /* is the activation key currently held?     */
     bool  touch_down;   /* is the radial finger currently pressed?   */

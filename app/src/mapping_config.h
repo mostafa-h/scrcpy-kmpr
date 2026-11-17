@@ -50,7 +50,7 @@
  *     RADIAL_MENU     Hold key + mouse -> radial selection ring
  *
  *   SYSTEM      Meta-mappings that control scrcpy-fps itself
- *     MODE_TOGGLE     Key that enables / disables FPS mode
+ *     MODE_TOGGLE     Activation key of the "fps" layer (default F8)
  *
  *   UNKNOWN     Parsed category string not recognised by this version.
  *               Stored but skipped at runtime so configs stay forward-
@@ -116,23 +116,163 @@ typedef struct {
 } sc_input_descriptor;
 
 /* =========================================================================
- * 2.  MAPPING MODE
+ * 2.  MAPPING LAYER
  *
- *     Every mapping belongs to a mode.  The active mode determines which
- *     mappings are live at any given moment.  This field exists in the data
- *     model now; runtime switching is implemented in a future phase.
+ *     Every mapping belongs to a layer.  The active layer determines which
+ *     mappings are live at any given moment; switching layers releases
+ *     everything the previous layer had pressed (see fps_mapper).
  *
- *     SC_MAPPING_MODE_FPS    — default; used for FPS / top-down shooters
- *     SC_MAPPING_MODE_DRIVE  — vehicle / driving layouts
+ *     A layer is identified at runtime by its index into sc_layer_list.
+ *     Two layers always exist:
  *
- *     JSON field:  "mode": "fps" | "drive"
- *     Omitting the field is equivalent to "fps" (backwards compatible).
+ *     SC_MAPPING_LAYER_FPS    — index 0, the base layer (default)
+ *     SC_MAPPING_LAYER_DRIVE  — index 1
+ *
+ *     Further layers can be declared in the config ("layers" array), up to
+ *     SC_MAX_USER_LAYERS of them (see below).
+ *
+ *     Each layer has a name and ONE activation key (a key or a chord such
+ *     as Alt+1), and every key is a TOGGLE:
+ *       - key of the active layer    -> Free Mouse mode (no layer active)
+ *       - key of any other layer     -> switch straight to that layer
+ *     Free Mouse mode is not a layer: it is the explicit absence of one (see
+ *     fps_mapper.h), has no name, no key and no mappings.
+ *
+ *     JSON (top level, next to "settings" / "mappings"):
+ *
+ *       "layers": [
+ *         { "name": "fps",   "key": "Key_Grave" },
+ *         { "name": "drive", "key": "Alt+Key_1" },
+ *         { "name": "menu",  "key": { "input": "Key_2", "mods": ["Ctrl"] } }
+ *       ]
+ *
+ *     JSON field on a mapping:  "layer": "<layer name>"
+ *     Omitting the field is equivalent to "fps".
+ *
+ *     Deprecated alias:  "mode": "fps" | "drive"
+ *     Older configs use "mode" for the same thing.  It is still accepted
+ *     (with a deprecation warning); if both are present "layer" wins.
+ *     This is the layer only -- unrelated to the FPS on/off state or to the
+ *     MODE_TOGGLE system key.
  * ========================================================================= */
 
-typedef enum {
-    SC_MAPPING_MODE_FPS   = 0,  /* default — always zero so memset gives FPS */
-    SC_MAPPING_MODE_DRIVE = 1,
-} sc_mapping_mode;
+/* A layer id: index into sc_layer_list.  Zero is the base (FPS) layer, so a
+ * zero-initialised mapping belongs to it, which keeps old configs working. */
+typedef unsigned sc_mapping_layer;
+
+#define SC_MAPPING_LAYER_FPS    0u   /* built-in base layer, always index 0 */
+#define SC_MAPPING_LAYER_DRIVE  1u   /* built-in, always index 1            */
+#define SC_LAYER_NAME_MAX       32   /* incl. terminating NUL               */
+
+/*
+ * HOW MANY LAYERS
+ *
+ * The two built-in layers ("fps", "drive") always exist.  Users may add more
+ * in the config; SC_MAX_USER_LAYERS is THE limit on how many.  It is the
+ * only place the limit is written down: raise it here (or build with
+ * -DSC_MAX_USER_LAYERS=N) and nothing else needs to change, because every
+ * table sized by the layer count is allocated to fit the layers actually
+ * configured.
+ *
+ * Free Mouse mode is not a layer and counts toward neither number.
+ */
+#define SC_BUILTIN_LAYER_COUNT  2u   /* "fps" and "drive" */
+
+#ifndef SC_MAX_USER_LAYERS
+#define SC_MAX_USER_LAYERS      5u   /* layers a config may add beyond them */
+#endif
+
+/** Most layers a config can hold in total (derived; do not edit). */
+#define SC_MAX_LAYERS           (SC_BUILTIN_LAYER_COUNT + SC_MAX_USER_LAYERS)
+
+/* The built-in ids must lie inside the built-in range */
+typedef char sc_assert_builtin_layer_ids
+    [(SC_MAPPING_LAYER_FPS < SC_BUILTIN_LAYER_COUNT
+      && SC_MAPPING_LAYER_DRIVE < SC_BUILTIN_LAYER_COUNT) ? 1 : -1];
+
+/** Default activation keys of the built-in layers.  A "layers" entry in the
+ *  config replaces them; for "fps" a CZN_MODE_TOGGLE entry does too. */
+#define SC_DEFAULT_FPS_LAYER_KEYCODE   SDLK_F8
+#define SC_DEFAULT_DRIVE_LAYER_KEYCODE SDLK_F2
+
+/** One layer: its name and its activation key. */
+typedef struct {
+    char                name[SC_LAYER_NAME_MAX];
+    sc_input_descriptor key;       /* valid only if key_set                */
+    bool                key_set;   /* false: the layer has no activation key */
+    bool                declared;  /* set by a "layers" entry in the config;
+                                    * false = still the built-in default    */
+} sc_cfg_layer;
+
+/**
+ * All layers.  Index == layer id.  The built-ins occupy the first
+ * SC_BUILTIN_LAYER_COUNT indices; user-defined layers follow in the order
+ * they were declared.  Heap-allocated and grown on demand like the other
+ * config lists, up to SC_MAX_LAYERS entries.
+ */
+typedef struct {
+    sc_cfg_layer *items;
+    unsigned      count;
+    unsigned      capacity;   /* internal: allocated slots */
+} sc_layer_list;
+
+/**
+ * Fill an EMPTY list with the built-in layers, each with its default key:
+ * "fps" (F8) and "drive" (F2).  Returns false (list left empty) if memory
+ * could not be allocated.  Do not call on a list that already owns memory.
+ */
+bool
+sc_layer_list_init_defaults(sc_layer_list *layers);
+
+/** Free the list's memory and leave it empty. */
+void
+sc_layer_list_destroy(sc_layer_list *layers);
+
+/** Index of the layer called @p name, or -1 if there is none. */
+int
+sc_layer_list_find(const sc_layer_list *layers, const char *name);
+
+/**
+ * Define a layer, or replace the key of an existing one.  @p key may be NULL
+ * (the layer then has no activation key).  Returns false, and changes
+ * nothing, if the name is invalid or the list already holds SC_MAX_LAYERS
+ * layers (or memory ran out).  On success the
+ * layer's index is stored in @p out_id (if not NULL).
+ */
+bool
+sc_layer_list_define(sc_layer_list *layers, const char *name,
+                     const sc_input_descriptor *key, sc_mapping_layer *out_id);
+
+/** Is @p name a legal layer name?  1..31 chars of [A-Za-z0-9_-]. */
+bool
+sc_layer_name_is_valid(const char *name);
+
+/**
+ * Does a KEY_DOWN of @p key with modifier state @p mods trigger the key
+ * chord described by @p required (modifier bits) + the keycode that was
+ * compared by the caller?
+ *
+ * Modifiers are matched EXACTLY, per modifier group (Shift, Ctrl, Alt, Gui):
+ *   - a group that is required must be held; the generic bits (SDL_KMOD_ALT
+ *     = left|right) mean "either side", a specific side means that side;
+ *   - a group that is NOT required must NOT be held, so Alt+1 does not fire
+ *     for Ctrl+Alt+1, and a bare key does not fire when Shift is down;
+ *   - lock keys (Num/Caps/Scroll lock, AltGr/Level5) are ignored;
+ *   - if @p key is itself a modifier key, its own group is ignored (SDL
+ *     already reports that modifier as held while it is being pressed).
+ */
+bool
+sc_keymod_chord_match(SDL_Keymod required, SDL_Keycode key, SDL_Keymod mods);
+
+/** sc_keymod_chord_match() for a keyboard descriptor, including the keycode. */
+bool
+sc_input_chord_match(const sc_input_descriptor *in, SDL_Keycode key,
+                     SDL_Keymod mods);
+
+/** Do two descriptors denote the same key chord? */
+bool
+sc_input_chord_equal(const sc_input_descriptor *a,
+                     const sc_input_descriptor *b);
 
 /* =========================================================================
  * 3.  SCREEN POSITION
@@ -172,7 +312,7 @@ typedef enum {
     CZN_MAPPING_TYPE_KEY_CYCLE,      /* wheel/key cycles through items    */
 
     /* SYSTEM family */
-    CZN_MAPPING_TYPE_MODE_TOGGLE,    /* key that flips FPS mode on/off    */
+    CZN_MAPPING_TYPE_MODE_TOGGLE,    /* activation key of the fps layer   */
 
     /* Sentinel */
     CZN_MAPPING_TYPE_UNKNOWN,
@@ -197,13 +337,15 @@ typedef enum {
  * Free-cursor behaviour for a CZN_TOUCH mapping.
  *
  * SC_FREE_CURSOR_NONE   — normal touch, no effect on cursor/camera
- * SC_FREE_CURSOR_ENTER  — pressing this key also enters free-cursor mode:
- *                         camera suspended, mouse cursor shown at touch pos
- * SC_FREE_CURSOR_EXIT   — pressing this key also exits free-cursor mode:
- *                         camera resumes, cursor hidden
+ * SC_FREE_CURSOR_ENTER  — pressing this key taps its position and then
+ *                         enters Free Mouse mode (no layer active, the
+ *                         cursor is released and warped to that position).
+ *                         Use a layer key to come back.
+ * SC_FREE_CURSOR_EXIT   — accepted for compatibility but has no effect: an
+ *                         "exit" mapping is only live while a layer is
+ *                         active, i.e. when the cursor is already captured.
  *
  * JSON field:  "freeCursor": "enter"  /  "exit"  /  omit for none
- * Multiple keys may be marked "enter" and multiple may be marked "exit".
  * A key cannot be both radial and free-cursor at the same time.
  */
 typedef enum {
@@ -216,7 +358,7 @@ typedef struct {
     sc_input_descriptor input;          /* what triggers this touch       */
     sc_frac_pos         pos;            /* where the finger lands         */
     sc_free_cursor_role free_cursor;    /* cursor/camera side-effect      */
-    sc_mapping_mode     mode;           /* SC_MAPPING_MODE_FPS (default)  */
+    sc_mapping_layer     layer;           /* SC_MAPPING_LAYER_FPS (default)  */
 } sc_cfg_touch;
 
 /* -------------------------------------------------------------------------
@@ -231,7 +373,7 @@ typedef struct {
     float               clamp_w;      /* half-width of bounding box (frac) */
     float               clamp_h;      /* half-height                       */
     float               sensitivity;  /* mouse px -> touch px multiplier   */
-    sc_mapping_mode     mode;         /* SC_MAPPING_MODE_FPS (default)     */
+    sc_mapping_layer     layer;         /* SC_MAPPING_LAYER_FPS (default)     */
 } sc_cfg_drag;
 
 /* -------------------------------------------------------------------------
@@ -264,7 +406,7 @@ typedef struct {
 
     /* Sprint extends every active axis to this offset */
     float offset_sprint;
-    sc_mapping_mode mode;  /* SC_MAPPING_MODE_FPS (default) */
+    sc_mapping_layer layer;  /* SC_MAPPING_LAYER_FPS (default) */
 } sc_cfg_movement;
 
 /* -------------------------------------------------------------------------
@@ -290,7 +432,7 @@ typedef struct {
      * travel independently of the in-game menu size.
      */
     float mouse_sensitivity;
-    sc_mapping_mode mode;  /* SC_MAPPING_MODE_FPS (default) */
+    sc_mapping_layer layer;  /* SC_MAPPING_LAYER_FPS (default) */
 } sc_cfg_radial_menu;
 
 /* -------------------------------------------------------------------------
@@ -315,14 +457,18 @@ typedef struct {
     sc_frac_pos         pos;              /* touch position for all items   */
     sc_input_descriptor keys[SC_KEY_CYCLE_MAX_KEYS];
     unsigned            key_count;
-    sc_mapping_mode     mode;  /* SC_MAPPING_MODE_FPS (default) */
+    sc_mapping_layer     layer;  /* SC_MAPPING_LAYER_FPS (default) */
 } sc_cfg_key_cycle;
 
 /* -------------------------------------------------------------------------
  * 4f.  SYSTEM / MODE_TOGGLE
  *
- *      The key that enables and disables FPS mapping mode globally.
- *      Normally F8; the config can remap it.
+ *      The classic FPS on/off key (default F8).  It is now simply the
+ *      activation key of the "fps" layer: a CZN_MODE_TOGGLE entry sets that
+ *      layer's key unless the "layers" array declares the "fps" layer, in
+ *      which case the layers entry wins.  Like every layer key it toggles:
+ *      Free Mouse -> fps layer -> Free Mouse, and from any other layer it
+ *      switches straight to fps.
  * --------------------------------------------------------------------- */
 typedef struct {
     sc_input_descriptor key;
@@ -355,14 +501,6 @@ typedef struct {
      * Typical range: 0.10 – 0.40.
      */
     float camera_radius;
-
-    /*
-     * Drive toggle key: while mappings are enabled, pressing this key
-     * switches active_mode between FPS and DRIVE.
-     * Configured via JSON "drive_toggle_key"; default F2.
-     */
-    sc_input_descriptor drive_toggle_key;
-    bool                drive_toggle_key_set;  /* false = use default F2 */
 } sc_global_settings;
 
 /* Sensible defaults -- used when a field is absent from the JSON */
@@ -427,6 +565,9 @@ typedef struct {
  */
 typedef struct {
     sc_global_settings  settings;
+
+    /* Layers and their activation keys (built-ins always present) */
+    sc_layer_list       layers;
 
     sc_touch_list       touches;       /* POINTER / TOUCH mappings         */
     sc_drag_list        drags;         /* POINTER / DRAG  mappings         */
@@ -528,6 +669,21 @@ bool sc_mapping_config_add_drag(sc_mapping_config *cfg,
 
 bool sc_mapping_config_add_movement(sc_mapping_config     *cfg,
                                     const sc_cfg_movement *movement);
+
+/**
+ * Pick the movement mapping of one layer.
+ *
+ * A layer has at most ONE movement mapping: the first entry (in file order)
+ * whose layer is @p layer.  Any further entries of the same layer are ignored
+ * -- they are neither merged nor otherwise processed -- and a warning is
+ * logged.  Entries of other layers never count.
+ *
+ * Returns NULL if the layer has no movement mapping.  The returned pointer
+ * refers into @p cfg and is valid as long as @p cfg is.
+ */
+const sc_cfg_movement *
+sc_mapping_config_select_layer_movement(const sc_mapping_config *cfg,
+                                        sc_mapping_layer          layer);
 
 bool sc_mapping_config_add_radial_menu(sc_mapping_config        *cfg,
                                        const sc_cfg_radial_menu *menu);

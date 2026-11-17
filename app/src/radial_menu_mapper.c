@@ -172,12 +172,12 @@ sc_radial_menu_mapper_init(struct sc_radial_menu_mapper *rm,
                  "using default key");
             rm->activation_key = SC_RADIAL_DEFAULT_KEY;
         }
-        rm->mode              = cfg->mode;
+        rm->layer              = cfg->layer;
         rm->center            = cfg->center;
         rm->touch_radius      = cfg->touch_radius;
         rm->mouse_sensitivity = cfg->mouse_sensitivity;
     } else {
-        rm->mode              = SC_MAPPING_MODE_FPS;
+        rm->layer              = SC_MAPPING_LAYER_FPS;
         rm->activation_key    = SC_RADIAL_DEFAULT_KEY;
         rm->center.x          = SC_RADIAL_DEFAULT_CENTER_X;
         rm->center.y          = SC_RADIAL_DEFAULT_CENTER_Y;
@@ -188,9 +188,12 @@ sc_radial_menu_mapper_init(struct sc_radial_menu_mapper *rm,
 
 void
 sc_radial_menu_mapper_release(struct sc_radial_menu_mapper *rm) {
-    radial_deactivate(rm);
-    /* Also clear any stale key-hold state so re-enabling FPS mode is clean */
-    rm->active = false;
+    radial_deactivate(rm);   /* touch-up only if the finger is down */
+    /* Also clear any stale key-hold state so re-enabling is clean */
+    rm->active     = false;
+    rm->touch_down = false;
+    rm->offset_x   = 0.0f;
+    rm->offset_y   = 0.0f;
 }
 
 bool

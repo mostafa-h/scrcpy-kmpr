@@ -104,7 +104,7 @@ typedef struct {
     float               pos_x;          /* fraction of frame width     */
     float               pos_y;          /* fraction of frame height    */
     sc_free_cursor_role free_cursor;     /* cursor/camera side-effect   */
-    sc_mapping_mode     mode;            /* SC_MAPPING_MODE_FPS default */
+    sc_mapping_layer     layer;            /* SC_MAPPING_LAYER_FPS default */
 } sc_touch_mapping;
 
 /* -----------------------------------------------------------------------

@@ -156,6 +156,7 @@ dependencies = [
     dependency('libavutil', version: '>= 58.2', static: static),
     dependency('libswresample', static: static),
     dependency('sdl3', version: '>= 3.2.0', static: static),
+    dependency('libcjson', static: static),
 ]
 
 if v4l2_support
@@ -355,3 +356,13 @@ if meson.version().version_compare('>= 0.58.0')
        devenv.set('SCRCPY_ICON_DIR', meson.current_source_dir() / 'data')
        meson.add_devenv(devenv)
 endif
+
+# Copy fps_mapping.json into the build directory next to scrcpy.exe
+# so it can be loaded at runtime with a bare filename.
+# Source file lives at: app/data/fps_mapping.json
+# Output lands at:      <builddir>/app/fps_mapping.json  (same folder as the exe)
+configure_file(
+    input:  'data/fps_mapping.json',
+    output: 'fps_mapping.json',
+    copy:   true,
+)

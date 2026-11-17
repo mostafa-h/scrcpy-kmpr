@@ -147,23 +147,15 @@ update_touch(struct sc_movement_mapper *mm) {
  * --------------------------------------------------------------------- */
 
 void
-sc_movement_mapper_init(struct sc_movement_mapper  *mm,
-                        struct sc_controller       *controller,
-                        struct sc_screen           *screen,
-                        const struct sc_fps_mapper *fps_mapper,
-                        const sc_cfg_movement      *cfg) {
-    assert(controller && screen && fps_mapper);
-    mm->controller = controller;
-    mm->screen     = screen;
-    mm->fps_mapper = fps_mapper;
-    mm->key_state  = 0;
-    mm->touch_down = false;
-    mm->cur_x      = 0.0f;
-    mm->cur_y      = 0.0f;
+sc_movement_mapper_configure(struct sc_movement_mapper *mm,
+                             const sc_cfg_movement     *cfg) {
+    /* No finger or held key may survive a change of geometry / bindings */
+    sc_movement_mapper_reset(mm);
+    mm->configured = true;
 
     if (cfg) {
         /* Geometry from parsed config */
-        mm->mode          = cfg->mode;
+        mm->layer          = cfg->layer;
         mm->center        = cfg->center;
         mm->offset_up     = cfg->offset_up;
         mm->offset_down   = cfg->offset_down;
@@ -197,7 +189,7 @@ sc_movement_mapper_init(struct sc_movement_mapper  *mm,
 #undef EXTRACT_KEY
     } else {
         /* Compiled-in fallback values */
-        mm->mode          = SC_MAPPING_MODE_FPS;
+        mm->layer          = SC_MAPPING_LAYER_FPS;
         mm->center.x      = SC_MOVE_DEFAULT_CENTER_X;
         mm->center.y      = SC_MOVE_DEFAULT_CENTER_Y;
         mm->offset_up     = SC_MOVE_DEFAULT_OFFSET_UP;
@@ -214,6 +206,30 @@ sc_movement_mapper_init(struct sc_movement_mapper  *mm,
 }
 
 void
+sc_movement_mapper_clear(struct sc_movement_mapper *mm) {
+    sc_movement_mapper_reset(mm);
+    mm->configured = false;
+}
+
+void
+sc_movement_mapper_init(struct sc_movement_mapper  *mm,
+                        struct sc_controller       *controller,
+                        struct sc_screen           *screen,
+                        const struct sc_fps_mapper *fps_mapper,
+                        const sc_cfg_movement      *cfg) {
+    assert(controller && screen && fps_mapper);
+    mm->controller = controller;
+    mm->screen     = screen;
+    mm->fps_mapper = fps_mapper;
+    mm->key_state  = 0;
+    mm->touch_down = false;
+    mm->cur_x      = 0.0f;
+    mm->cur_y      = 0.0f;
+    mm->configured = false;
+    sc_movement_mapper_configure(mm, cfg);
+}
+
+void
 sc_movement_mapper_release(struct sc_movement_mapper *mm) {
     if (!mm->touch_down) {
         return;
@@ -223,11 +239,22 @@ sc_movement_mapper_release(struct sc_movement_mapper *mm) {
     LOGI("[movement_mapper] joystick UP");
 }
 
+void
+sc_movement_mapper_reset(struct sc_movement_mapper *mm) {
+    sc_movement_mapper_release(mm);   /* touch-up only if finger is down */
+    mm->key_state = 0;
+}
+
 bool
 sc_movement_mapper_handle_event(struct sc_movement_mapper *mm,
                                 const SDL_Event           *event) {
     /* Gate everything on FPS mode being active */
     if (mm->fps_mapper->state != SC_FPS_STATE_ACTIVE) {
+        return false;
+    }
+
+    /* The active layer has no movement mapping */
+    if (!mm->configured) {
         return false;
     }
 
@@ -290,8 +317,7 @@ sc_movement_mapper_handle_event(struct sc_movement_mapper *mm,
              * Also reset key state so no phantom keys are held after focus
              * returns.
              */
-            sc_movement_mapper_release(mm);
-            mm->key_state = 0;
+            sc_movement_mapper_reset(mm);
             return false; /* don't consume; let fps_mapper handle it too */
 
         default:

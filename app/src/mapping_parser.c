@@ -157,6 +157,11 @@ static const sc_mod_name_entry SC_MOD_NAME_TABLE[] = {
     { "Alt",        SDL_KMOD_ALT    },
     { "LeftAlt",    SDL_KMOD_LALT   },
     { "RightAlt",   SDL_KMOD_RALT   },
+    { "Gui",        SDL_KMOD_GUI    },   /* Windows / Command / Super key */
+    { "LeftGui",    SDL_KMOD_LGUI   },
+    { "RightGui",   SDL_KMOD_RGUI   },
+    { "Super",      SDL_KMOD_GUI    },
+    { "Meta",       SDL_KMOD_GUI    },
 };
 #define SC_MOD_NAME_COUNT \
     (sizeof SC_MOD_NAME_TABLE / sizeof SC_MOD_NAME_TABLE[0])
@@ -195,22 +200,136 @@ parse_key_name(const char *name, sc_input_descriptor *out) {
  * Resolve a modifier name string to an SDL_Keymod bit.
  * Returns 0 (no modifier) and logs a warning if not found.
  */
+static bool
+lookup_mod_name(const char *name, bool ci, SDL_Keymod *out);
+
 static SDL_Keymod
 parse_mod_name(const char *name) {
-    for (size_t i = 0; i < SC_MOD_NAME_COUNT; i++) {
-        if (strcmp(SC_MOD_NAME_TABLE[i].name, name) == 0) {
-            return SC_MOD_NAME_TABLE[i].mod;
-        }
+    SDL_Keymod m = 0;
+    if (lookup_mod_name(name, false, &m)) {
+        return m;
     }
     LOGW("[mapping_parser] unknown modifier name: \"%s\"", name);
     return 0;
 }
 
+/* Quiet modifier lookup; @p ci = ignore case (used for chord strings). */
+static bool
+lookup_mod_name(const char *name, bool ci, SDL_Keymod *out) {
+    for (size_t i = 0; i < SC_MOD_NAME_COUNT; i++) {
+        const char *n = SC_MOD_NAME_TABLE[i].name;
+        if (ci ? SDL_strcasecmp(n, name) == 0 : strcmp(n, name) == 0) {
+            *out = SC_MOD_NAME_TABLE[i].mod;
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Relaxed key lookup used for chord strings and bare names: besides the
+ * canonical "Key_W" it accepts "W", "Grave", "1" (the "Key_" prefix is
+ * optional) in any letter case.  Canonical names are tried first.
+ */
+static bool
+lookup_key_relaxed(const char *name, sc_input_descriptor *out) {
+    char prefixed[96];
+    if (strlen(name) + 5 >= sizeof prefixed) {
+        return false;
+    }
+    snprintf(prefixed, sizeof prefixed, "Key_%s", name);
+
+    for (int pass = 0; pass < 2; pass++) {
+        const char *want = pass == 0 ? name : prefixed;
+        for (size_t i = 0; i < SC_KEY_NAME_COUNT; i++) {
+            if (SDL_strcasecmp(SC_KEY_NAME_TABLE[i].name, want) == 0) {
+                return parse_key_name(SC_KEY_NAME_TABLE[i].name, out);
+            }
+        }
+    }
+    return false;
+}
+
+static char *
+trim_ws(char *s) {
+    while (*s == ' ' || *s == '\t') s++;
+    char *e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t')) *--e = '\0';
+    return s;
+}
+
+/*
+ * Parse a key chord string such as "Alt+1", "Ctrl+Shift+Key_1" or
+ * "Ctrl + Alt + Grave":  zero or more modifier names, then exactly one key,
+ * separated by '+'.  The modifiers become required_mods; modifier names are
+ * matched case-insensitively.  Returns false (and logs why) on any unknown
+ * token.  A chord is one key plus held modifiers -- not several plain keys.
+ */
+static bool
+parse_key_chord_string(const char *s, sc_input_descriptor *out) {
+    char buf[96];
+    if (strlen(s) >= sizeof buf) {
+        LOGW("[mapping_parser] key chord too long: \"%s\"", s);
+        return false;
+    }
+    strcpy(buf, s);
+
+    SDL_Keymod mods = 0;
+    char *p = buf;
+    char *plus;
+    /* Every token before the LAST '+'-separated one must be a modifier.
+     * A '+' with nothing before it is left in place (it ends the loop). */
+    while ((plus = strchr(p, '+')) != NULL && plus != p) {
+        *plus = '\0';
+        char *tok = trim_ws(p);
+        SDL_Keymod m = 0;
+        if (!lookup_mod_name(tok, true, &m)) {
+            LOGW("[mapping_parser] unknown modifier \"%s\" in key chord "
+                 "\"%s\"", tok, s);
+            return false;
+        }
+        mods |= m;
+        p = plus + 1;
+    }
+
+    char *keytok = trim_ws(p);
+    if (!*keytok || !lookup_key_relaxed(keytok, out)) {
+        LOGW("[mapping_parser] unknown key \"%s\" in key chord \"%s\"",
+             keytok, s);
+        return false;
+    }
+    out->required_mods |= mods;
+    return true;
+}
+
+/*
+ * A key given as a plain string: canonical name ("Key_W"), a bare name
+ * ("Grave"), or a chord ("Alt+1").  Plain canonical names behave exactly as
+ * they always did.
+ */
+static bool
+parse_key_string(const char *s, sc_input_descriptor *out) {
+    if (strchr(s, '+') && strlen(s) > 1) {
+        return parse_key_chord_string(s, out);
+    }
+    for (size_t i = 0; i < SC_KEY_NAME_COUNT; i++) {   /* canonical first */
+        if (strcmp(SC_KEY_NAME_TABLE[i].name, s) == 0) {
+            return parse_key_name(s, out);
+        }
+    }
+    if (lookup_key_relaxed(s, out)) {
+        return true;
+    }
+    LOGW("[mapping_parser] unknown key name: \"%s\"", s);
+    return false;
+}
+
 /*
  * Parse an input field from a cJSON value.
  *
- * Accepts two forms:
- *   String:  "Key_W"
+ * Accepts these forms:
+ *   String:  "Key_W"                        (also "W", "Grave")
+ *   Chord:   "Alt+1", "Ctrl+Shift+Key_1"    modifiers + one key
  *   Object:  { "input": "Key_W", "mods": ["Ctrl", "Shift"] }
  *
  * Returns false if the key name is invalid.
@@ -219,8 +338,10 @@ static bool
 parse_input(const cJSON *val, const char *field_name, int entry_idx,
             sc_input_descriptor *out) {
     if (cJSON_IsString(val)) {
-        /* Plain string form — no modifiers */
-        if (!parse_key_name(val->valuestring, out)) {
+        /* String form: plain name or "Mod+Key" chord */
+        out->required_mods  = 0;
+        out->forbidden_mods = 0;
+        if (!parse_key_string(val->valuestring, out)) {
             LOGW("[mapping_parser] entry %d: invalid key name in \"%s\"",
                  entry_idx, field_name);
             return false;
@@ -324,7 +445,9 @@ parse_float(const cJSON *obj, const char *field, int entry_idx,
 /* =========================================================================
  * §3  DUPLICATE DETECTION
  *
- * We check for duplicate (input, pos) pairs within the same mapping type.
+ * We check for duplicate (input, pos) pairs within the same mapping type AND
+ * the same layer: only one layer is live at a time, so binding the same key
+ * in different layers is the whole point of layers, not a mistake.
  * Duplicates are warned about but not dropped — the warning is enough to
  * help users notice accidental copy-paste errors in their config.
  * ========================================================================= */
@@ -336,7 +459,8 @@ warn_duplicate_touch(const sc_mapping_config *cfg,
     const sc_cfg_touch *existing =
         sc_mapping_config_get_touches(cfg, &count);
     for (size_t i = 0; i < count; i++) {
-        if (existing[i].input.type == candidate->input.type) {
+        if (existing[i].layer == candidate->layer
+                && existing[i].input.type == candidate->input.type) {
             bool same_key =
                 (candidate->input.type == SC_INPUT_TYPE_KEY &&
                  existing[i].input.keycode == candidate->input.keycode) ||
@@ -369,7 +493,7 @@ warn_duplicate_radial_menu(const sc_mapping_config *cfg,
             (candidate->activation.type == SC_INPUT_TYPE_KEY
              ? existing[i].activation.keycode == candidate->activation.keycode
              : existing[i].activation.button  == candidate->activation.button);
-        if (same_key) {
+        if (same_key && existing[i].layer == candidate->layer) {
             LOGW("[mapping_parser] duplicate CZN_RADIAL_MENU: same activation "
                  "key already bound to center (%.4f, %.4f)",
                  (double) existing[i].center.x,
@@ -385,33 +509,220 @@ warn_duplicate_radial_menu(const sc_mapping_config *cfg,
 /* ---- 4a.  CZN_POINTER / CZN_TOUCH ----------------------------------- */
 
 /*
- * parse_mode — read the optional "mode" field from a mapping object.
+ * parse_layer_value -- resolve a layer NAME to a layer id.
  *
- * "fps"   → SC_MAPPING_MODE_FPS   (default when field is absent)
- * "drive" → SC_MAPPING_MODE_DRIVE
+ * Names come from the layer list: the built-ins "fps" and "drive" plus any
+ * layer declared in the "layers" array (which is parsed before the
+ * mappings, so declaration order in the file does not matter).
  *
- * Unknown strings log a warning and fall back to FPS so configs written
- * for future versions of scrcpy-fps remain loadable.
+ * @p prop is the JSON property the value came from ("layer" or the
+ * deprecated "mode"); it is used only for log messages.
+ *
+ * Invalid values (not a string / unknown name) log a warning and fall back
+ * to FPS so configs written for future versions remain loadable.
  */
-static sc_mapping_mode
-parse_mode(const cJSON *jobj, int idx) {
-    const cJSON *jmode = cJSON_GetObjectItemCaseSensitive(jobj, "mode");
-    if (!jmode) {
-        return SC_MAPPING_MODE_FPS; /* field absent — default */
+static sc_mapping_layer
+parse_layer_value(const sc_mapping_config *cfg, const cJSON *jv,
+                  const char *prop, int idx) {
+    if (!cJSON_IsString(jv)) {
+        LOGW("[mapping_parser] entry %d: \"%s\" must be a string; "
+             "using default \"fps\"", idx, prop);
+        return SC_MAPPING_LAYER_FPS;
     }
-    if (!cJSON_IsString(jmode)) {
-        LOGW("[mapping_parser] entry %d: \"mode\" must be a string; "
-             "using default \"fps\"", idx);
-        return SC_MAPPING_MODE_FPS;
-    }
-    const char *s = jmode->valuestring;
-    if (strcmp(s, "fps") == 0)   return SC_MAPPING_MODE_FPS;
-    if (strcmp(s, "drive") == 0) return SC_MAPPING_MODE_DRIVE;
 
-    LOGW("[mapping_parser] entry %d: unknown mode \"%s\"; "
-         "valid values are \"fps\", \"drive\" — using default \"fps\"",
-         idx, s);
-    return SC_MAPPING_MODE_FPS;
+    int id = sc_layer_list_find(&cfg->layers, jv->valuestring);
+    if (id >= 0) {
+        return (sc_mapping_layer) id;
+    }
+
+    char valid[256] = "";
+    for (unsigned i = 0; i < cfg->layers.count; i++) {
+        size_t used = strlen(valid);
+        snprintf(valid + used, sizeof valid - used, "%s\"%s\"",
+                 i ? ", " : "", cfg->layers.items[i].name);
+    }
+    LOGW("[mapping_parser] entry %d: unknown layer \"%s\" in \"%s\"; "
+         "defined layers are %s -- using default \"fps\"",
+         idx, jv->valuestring, prop, valid);
+    return SC_MAPPING_LAYER_FPS;
+}
+
+/*
+ * parse_layer -- read the layer a mapping object belongs to.
+ *
+ *   "layer": "<name>"            preferred
+ *   "mode":  "<name>"            DEPRECATED alias, still accepted
+ *
+ * Precedence and compatibility:
+ *   - only "layer"            -> used
+ *   - only "mode"             -> used, plus a deprecation warning
+ *   - both                    -> "layer" wins, "mode" is ignored (warning)
+ *   - neither                 -> FPS (the default)
+ * An invalid "layer" value falls back to FPS; it does NOT fall back to
+ * "mode", because "layer" takes precedence whenever it is present.
+ */
+static sc_mapping_layer
+parse_layer(const sc_mapping_config *cfg, const cJSON *jobj, int idx) {
+    const cJSON *jlayer = cJSON_GetObjectItemCaseSensitive(jobj, "layer");
+    const cJSON *jmode  = cJSON_GetObjectItemCaseSensitive(jobj, "mode");
+
+    if (jmode) {
+        if (jlayer) {
+            LOGW("[mapping_parser] entry %d: both \"layer\" and the "
+                 "deprecated \"mode\" are set; \"layer\" takes precedence "
+                 "and \"mode\" is ignored -- please remove \"mode\"", idx);
+        } else {
+            LOGW("[mapping_parser] entry %d: \"mode\" is deprecated and will "
+                 "be removed in a future version; please migrate to "
+                 "\"layer\" (e.g. \"layer\": \"drive\")", idx);
+        }
+    }
+
+    if (jlayer) {
+        return parse_layer_value(cfg, jlayer, "layer", idx);
+    }
+    if (jmode) {
+        return parse_layer_value(cfg, jmode, "mode", idx);
+    }
+    return SC_MAPPING_LAYER_FPS;   /* field absent -- default */
+}
+
+/*
+ * parse_layers -- the optional top-level "layers" array.
+ *
+ *   "layers": [ { "name": "fps",   "key": "Key_Grave" },
+ *               { "name": "drive", "key": "Alt+Key_1" } ]
+ *
+ * Each entry declares (or reconfigures) one layer: its name and its
+ * activation key.  "key" takes any form parse_input() accepts, so chords
+ * work ("Ctrl+Shift+1" or { "input": "Key_1", "mods": ["Ctrl"] }).  It must
+ * be a keyboard key.  An entry for "fps" or "drive" replaces that built-in's
+ * default; any other valid name adds a layer (up to SC_MAX_USER_LAYERS).
+ *
+ * A layer without a "key" is allowed but cannot be activated (it logs a
+ * warning).
+ */
+static void
+parse_layers(const cJSON *jlayers, sc_mapping_config *cfg) {
+    if (!cJSON_IsArray(jlayers)) {
+        LOGW("[mapping_parser] \"layers\" must be an array -- ignored");
+        return;
+    }
+
+    int idx = 0;
+    const cJSON *je;
+    cJSON_ArrayForEach(je, jlayers) {
+        int i = idx++;
+        if (!cJSON_IsObject(je)) {
+            LOGW("[mapping_parser] layers[%d]: not an object -- skipped", i);
+            continue;
+        }
+        const cJSON *jname = cJSON_GetObjectItemCaseSensitive(je, "name");
+        if (!cJSON_IsString(jname)
+                || !sc_layer_name_is_valid(jname->valuestring)) {
+            LOGW("[mapping_parser] layers[%d]: \"name\" is required and must "
+                 "be 1-%d characters of [A-Za-z0-9_-] -- skipped",
+                 i, SC_LAYER_NAME_MAX - 1);
+            continue;
+        }
+        const char *name = jname->valuestring;
+
+        sc_input_descriptor key;
+        memset(&key, 0, sizeof key);
+        bool have_key = false;
+
+        const cJSON *jkey = cJSON_GetObjectItemCaseSensitive(je, "key");
+        if (jkey) {
+            if (!parse_input(jkey, "key", i, &key)) {
+                LOGW("[mapping_parser] layers[%d] (\"%s\"): invalid \"key\" "
+                     "-- the layer will have no activation key", i, name);
+            } else if (key.type != SC_INPUT_TYPE_KEY) {
+                LOGW("[mapping_parser] layers[%d] (\"%s\"): the activation "
+                     "key must be a keyboard key, not a mouse input -- the "
+                     "layer will have no activation key", i, name);
+            } else {
+                have_key = true;
+            }
+        }
+
+        /* Was this layer already declared by an earlier entry of this
+         * array?  (A built-in that is merely being configured for the first
+         * time has not been declared yet.) */
+        int prev = sc_layer_list_find(&cfg->layers, name);
+        bool redeclared = prev >= 0 && cfg->layers.items[prev].declared;
+
+        sc_mapping_layer id;
+        if (!sc_layer_list_define(&cfg->layers, name,
+                                  have_key ? &key : NULL, &id)) {
+            LOGW("[mapping_parser] layers[%d] (\"%s\"): cannot add layer: "
+                 "at most %u user-defined layers are supported in addition "
+                 "to the built-in \"fps\" and \"drive\" -- skipped",
+                 i, name, (unsigned) SC_MAX_USER_LAYERS);
+            continue;
+        }
+        if (redeclared) {
+            LOGW("[mapping_parser] layers[%d]: layer \"%s\" is declared more "
+                 "than once; the later declaration replaces the earlier", i,
+                 name);
+        }
+        if (!have_key) {
+            LOGW("[mapping_parser] layers[%d]: layer \"%s\" has no activation "
+                 "key and cannot be switched to", i, name);
+        }
+    }
+}
+
+/*
+ * validate_layer_keys -- run once everything is parsed.
+ *
+ * 1. The base layer's key.  Historically the FPS on/off key was configured
+ *    with a CZN_MODE_TOGGLE entry (default F8).  That key is now simply the
+ *    activation key of the "fps" layer: unless a "layers" entry declares the
+ *    "fps" layer, a CZN_MODE_TOGGLE entry sets its key, and without one it
+ *    stays at the built-in default.  If a "layers" entry declares "fps" it
+ *    wins and CZN_MODE_TOGGLE is ignored (with a warning).
+ *
+ * 2. Activation keys must be unique: if two layers use the same chord the
+ *    later one loses its key (with a warning) rather than silently shadowing
+ *    the earlier.
+ */
+static void
+validate_layer_keys(sc_mapping_config *cfg) {
+    sc_layer_list *L = &cfg->layers;
+    if (L->count <= SC_MAPPING_LAYER_FPS) {
+        return;   /* no layer table (allocation failed): nothing to resolve */
+    }
+
+    if (cfg->mode_toggle_set) {
+        if (L->items[SC_MAPPING_LAYER_FPS].declared) {
+            LOGW("[mapping_parser] CZN_MODE_TOGGLE is ignored: the \"fps\" "
+                 "layer declares its own key in \"layers\"");
+        } else if (cfg->mode_toggle.key.type == SC_INPUT_TYPE_KEY) {
+            L->items[SC_MAPPING_LAYER_FPS].key     = cfg->mode_toggle.key;
+            L->items[SC_MAPPING_LAYER_FPS].key_set = true;
+        } else {
+            LOGW("[mapping_parser] CZN_MODE_TOGGLE must be a keyboard key; "
+                 "the \"fps\" layer keeps its default key");
+        }
+    }
+
+    for (unsigned i = 0; i < L->count; i++) {
+        if (!L->items[i].key_set) {
+            continue;
+        }
+        for (unsigned j = 0; j < i; j++) {
+            if (L->items[j].key_set
+                    && sc_input_chord_equal(&L->items[i].key,
+                                            &L->items[j].key)) {
+                LOGW("[mapping_parser] layer \"%s\" uses the same key as "
+                     "layer \"%s\"; activation keys must be unique -- "
+                     "\"%s\" has no activation key", L->items[i].name,
+                     L->items[j].name, L->items[i].name);
+                L->items[i].key_set = false;
+                break;
+            }
+        }
+    }
 }
 
 static bool
@@ -459,7 +770,7 @@ parse_czn_touch(const cJSON *jobj, int idx, sc_mapping_config *cfg) {
         }
     }
 
-    t.mode = parse_mode(jobj, idx);
+    t.layer = parse_layer(cfg, jobj, idx);
 
     warn_duplicate_touch(cfg, &t);
     return sc_mapping_config_add_touch(cfg, &t);
@@ -533,17 +844,11 @@ parse_czn_movement(const cJSON *jobj, int idx, sc_mapping_config *cfg) {
     }
 
     /*
-     * Duplicate movement entries are unusual (most configs have exactly one)
-     * but not invalid — log at INFO level only.
+     * Every parsed movement entry is stored as-is.  Which one is USED is
+     * decided per layer by sc_mapping_config_select_layer_movement(): the
+     * first entry of each layer wins and extras are ignored with a warning.
      */
-    size_t count;
-    sc_mapping_config_get_movements(cfg, &count);
-    if (count > 0) {
-        LOGI("[mapping_parser] entry %d (CZN_MOVEMENT): adding a second "
-             "movement joystick (first already loaded)", idx);
-    }
-
-    m.mode = parse_mode(jobj, idx);
+    m.layer = parse_layer(cfg, jobj, idx);
     return sc_mapping_config_add_movement(cfg, &m);
 }
 
@@ -598,7 +903,7 @@ parse_czn_radial_menu(const cJSON *jobj, int idx, sc_mapping_config *cfg) {
         }
     }
 
-    rm.mode = parse_mode(jobj, idx);
+    rm.layer = parse_layer(cfg, jobj, idx);
 
     warn_duplicate_radial_menu(cfg, &rm);
     return sc_mapping_config_add_radial_menu(cfg, &rm);
@@ -688,7 +993,7 @@ parse_czn_key_cycle(const cJSON *jobj, int idx, sc_mapping_config *cfg) {
         return false;
     }
 
-    kc.mode = parse_mode(jobj, idx);
+    kc.layer = parse_layer(cfg, jobj, idx);
     return sc_mapping_config_add_key_cycle(cfg, &kc);
 }
 
@@ -899,12 +1204,21 @@ sc_mapping_parser_load(const char *path, sc_mapping_config *cfg) {
         parse_global_settings(jsettings, cfg);
     }
 
+    /* ---- 7c'. Layers (optional) -- BEFORE the mappings, which refer to
+     *           layers by name ----------------------------------------- */
+
+    const cJSON *jlayers = cJSON_GetObjectItemCaseSensitive(root, "layers");
+    if (jlayers) {
+        parse_layers(jlayers, cfg);
+    }
+
     /* ---- 7d. Mappings array ------------------------------------------ */
 
     const cJSON *jmappings = cJSON_GetObjectItemCaseSensitive(root, "mappings");
     if (!jmappings) {
         LOGW("[mapping_parser] \"%s\": no \"mappings\" array found; "
              "file loaded with 0 mappings", path);
+        validate_layer_keys(cfg);
         cJSON_Delete(root);
         return true;  /* not a fatal error */
     }
@@ -932,6 +1246,8 @@ sc_mapping_parser_load(const char *path, sc_mapping_config *cfg) {
         ok ? loaded++ : skipped++;
         total++;
     }
+
+    validate_layer_keys(cfg);   /* needs the mode-toggle key, parsed above */
 
     cJSON_Delete(root);
 

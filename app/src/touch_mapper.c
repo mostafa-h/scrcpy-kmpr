@@ -163,6 +163,10 @@ mod_specificity(const sc_input_descriptor *input) {
  * --------------------------------------------------------------------- */
 
 /*
+ * Only mappings that belong to the currently active layer are candidates, so
+ * the same key / button may be bound differently in different layers without
+ * an entry of an inactive layer shadowing the one that should fire.
+ *
  * Among all mappings matching the event, pick the most specific one (most
  * required modifier groups); ties go to the first in the table.  This makes
  * "F" and "Shift+F" independent of their order in the JSON: holding Shift
@@ -175,6 +179,9 @@ find_slot_for_key(const struct sc_touch_mapper *tm,
     int best_spec = -1;
     for (unsigned i = 0; i < tm->mapping_count; i++) {
         const sc_input_descriptor *in = &tm->mappings[i].input;
+        if (tm->mappings[i].layer != tm->fps_mapper->active_layer) {
+            continue; /* belongs to another layer */
+        }
         if (in->type == SC_INPUT_TYPE_KEY &&
                 in->keycode == keycode &&
                 mods_match(in, mods)) {
@@ -195,6 +202,9 @@ find_slot_for_button(const struct sc_touch_mapper *tm,
     int best_spec = -1;
     for (unsigned i = 0; i < tm->mapping_count; i++) {
         const sc_input_descriptor *in = &tm->mappings[i].input;
+        if (tm->mappings[i].layer != tm->fps_mapper->active_layer) {
+            continue; /* belongs to another layer */
+        }
         if (in->type == SC_INPUT_TYPE_MOUSE_BUTTON &&
                 in->button == button &&
                 mods_match(in, mods)) {
@@ -215,6 +225,9 @@ find_slot_for_wheel(const struct sc_touch_mapper *tm,
     int best_spec = -1;
     for (unsigned i = 0; i < tm->mapping_count; i++) {
         const sc_input_descriptor *in = &tm->mappings[i].input;
+        if (tm->mappings[i].layer != tm->fps_mapper->active_layer) {
+            continue; /* belongs to another layer */
+        }
         if (in->type == SC_INPUT_TYPE_WHEEL &&
                 in->wheel_dir == dir &&
                 mods_match(in, mods)) {
@@ -241,9 +254,9 @@ slot_press(struct sc_touch_mapper *tm, unsigned slot) {
         return; /* already down — ignore (no auto-repeat) */
     }
 
-    /* Mode gate: only fire if mappings_enabled and mode matches */
+    /* Layer gate: only fire if mappings_enabled and layer matches */
     if (tm->fps_mapper->state != SC_FPS_STATE_ACTIVE ||
-            m->mode != tm->fps_mapper->active_mode) {
+            m->layer != tm->fps_mapper->active_layer) {
         return;
     }
 
@@ -325,7 +338,7 @@ slot_wheel_tap(struct sc_touch_mapper *tm, unsigned slot) {
     sc_touch_mapping *m = &tm->mappings[slot];
 
     if (tm->fps_mapper->state != SC_FPS_STATE_ACTIVE ||
-            m->mode != tm->fps_mapper->active_mode) {
+            m->layer != tm->fps_mapper->active_layer) {
         return;
     }
     if (!SDL_CompareAndSwapAtomicInt(&s->wheel_busy, 0, 1)) {
@@ -387,7 +400,7 @@ sc_touch_mapper_init(struct sc_touch_mapper     *tm,
             tm->mappings[i].pos_x       = touches[i].pos.x;
             tm->mappings[i].pos_y       = touches[i].pos.y;
             tm->mappings[i].free_cursor = touches[i].free_cursor;
-            tm->mappings[i].mode        = touches[i].mode;
+            tm->mappings[i].layer        = touches[i].layer;
             tm->slots[i] = (sc_touch_slot){ .active = false,
                                             .cur_x = 0.0f, .cur_y = 0.0f };
         }

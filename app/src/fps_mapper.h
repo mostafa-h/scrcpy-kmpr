@@ -84,34 +84,58 @@ struct sc_key_cycle_mapper;
 #define SC_FPS_MAPPER_ANCHOR_X 0.75f
 #define SC_FPS_MAPPER_ANCHOR_Y 0.50f
 
-/*
- * Dedicated pointer ID for direct cursor taps in free-cursor mode.
- * Must not collide with existing IDs:
- *   -4  camera, -5 movement, -6 radial, -7..-70 touch_mapper slots
- * Using -71 gives plenty of room.
- */
-#define SC_POINTER_ID_FREE_CURSOR_FINGER UINT64_C(-71)
-
 #define SC_FPS_MAPPER_MAX_RADIAL_MENUS 8
 
 /*
- * Three-state execution model
+ * Execution model: exactly two kinds of state.
  *
- *   INACTIVE     — FPS system off; all events pass to scrcpy normally.
- *   ACTIVE       — Mouse captured, camera live, mappings run.
- *   FREE_CURSOR  — Mouse released and visible, camera and mappings
- *                  suspended, active_mode preserved for resume.
+ *   FREE_MOUSE — no mapping layer is active.  The mouse is released and
+ *                visible and every event passes to scrcpy untouched: normal
+ *                mouse (and keyboard) behaviour.  This is the initial state.
+ *                It is an explicit state of its own, NOT a layer: it is not
+ *                in the layer list, has no name, key or mappings, and
+ *                active_layer holds SC_MAPPING_LAYER_NONE while it lasts.
  *
- * Toggle key transitions:
- *   INACTIVE    → ACTIVE       (active_mode unchanged)
- *   ACTIVE      → FREE_CURSOR
- *   FREE_CURSOR → ACTIVE       (active_mode unchanged, resume same mode)
+ *   ACTIVE     — exactly one mapping layer (active_layer) is live: mouse
+ *                captured, camera running, that layer's mappings firing.
+ *
+ * Every layer's activation key is a TOGGLE:
+ *
+ *   FREE_MOUSE + key of layer L        → ACTIVE(L)
+ *   ACTIVE(L)  + key of layer L        → FREE_MOUSE
+ *   ACTIVE(L)  + key of another layer M→ ACTIVE(M)   (direct, no detour)
+ *
+ * There is only ever one active_layer, so two layers can never be live at
+ * once.  Every transition runs the complete input cleanup (see
+ * fps_mapper_release_layer_inputs) before the new state is published.
  */
 typedef enum {
-    SC_FPS_STATE_INACTIVE    = 0,
-    SC_FPS_STATE_ACTIVE      = 1,
-    SC_FPS_STATE_FREE_CURSOR = 2,
+    SC_FPS_STATE_FREE_MOUSE = 0,
+    SC_FPS_STATE_ACTIVE     = 1,
 } sc_fps_state;
+
+/* active_layer while in FREE_MOUSE: deliberately not a valid layer index */
+#define SC_MAPPING_LAYER_NONE ((sc_mapping_layer) -1)
+
+/**
+ * Everything the runtime keeps per layer.  One entry per configured layer,
+ * in layer-id order, in a single heap table owned by the fps_mapper (see
+ * sc_fps_mapper_init / sc_fps_mapper_destroy).
+ */
+struct sc_fps_layer {
+    char                name[SC_LAYER_NAME_MAX];
+    sc_input_descriptor key;        /* activation key; valid if key_set   */
+    bool                key_set;
+    bool                key_held;   /* key DOWN seen, matching UP not yet */
+
+    /* The layer's (single) movement mapping.  The one movement_peer is
+     * pointed at the active layer's entry on every layer switch. */
+    struct {
+        bool            present;    /* layer has a movement mapping          */
+        bool            defaults;   /* present, but use compiled-in defaults */
+        sc_cfg_movement cfg;        /* copy; valid when present && !defaults */
+    } movement;
+};
 
 struct sc_fps_mapper {
     struct sc_controller *controller;
@@ -124,17 +148,35 @@ struct sc_fps_mapper {
      */
     bool allowed;
 
-    sc_fps_state    state;           /* current three-state value       */
+    sc_fps_state    state;           /* FREE_MOUSE or ACTIVE            */
 
     /*
-     * active_mode: which sc_mapping_mode is live when state == ACTIVE.
-     * Preserved across FREE_CURSOR so toggling back returns to same mode.
+     * active_layer: the one live layer when state == ACTIVE, otherwise
+     * SC_MAPPING_LAYER_NONE.  Never read it without checking state.
      */
-    sc_mapping_mode active_mode;
+    sc_mapping_layer active_layer;
 
-    /* Drive toggle key — switches FPS<->DRIVE while mappings_enabled */
-    SDL_Keycode drive_toggle_key;
-    SDL_Keymod  drive_toggle_required_mods;
+    /*
+     * Layers and their activation keys, copied from the config (or the
+     * built-in defaults).  Index == layer id; index 0 is the base layer.
+     *
+     * Each layer key is a toggle (see the execution model above) and is
+     * live in every state, FREE_MOUSE included.  A key chord (e.g. Alt+1)
+     * fires on the KEY_DOWN of its final key if exactly the required
+     * modifiers are held at that moment.
+     *
+     * key_held is true from the KEY_DOWN that fired a layer's key until the
+     * matching KEY_UP.  While it is set, auto-repeat of that key is ignored
+     * (so holding the key can not flip the layer back and forth) and the
+     * KEY_UP is swallowed even if the modifiers were already released.
+     *
+     * The table is heap-allocated to hold exactly layer_count entries (no
+     * fixed maximum lives here).  It is owned by this struct: it is created
+     * by sc_fps_mapper_init and released by sc_fps_mapper_destroy.
+     */
+    struct sc_fps_layer *layers;
+    unsigned             layer_count;
+
     bool touch_down;     /* is a virtual finger currently pressed?  */
 
     /* Current virtual-finger position in frame coordinates */
@@ -146,10 +188,6 @@ struct sc_fps_mapper {
     float anchor_y;       /* camera touch anchor, fraction of frame height */
     float camera_radius;  /* recentre circle radius, fraction of frame WIDTH */
     float sensitivity;    /* mouse delta multiplier                        */
-
-    /* Toggle key — defaults to SDLK_F8 when no config is loaded */
-    SDL_Keycode toggle_key;
-    SDL_Keymod  toggle_required_mods;
 
     /*
      * Peer pointer to the movement_mapper.  When set, fps_mapper forwards
@@ -181,56 +219,57 @@ struct sc_fps_mapper {
     bool radial_active;
 
     /*
-     * Free-cursor mode: camera suspended, mouse cursor visible and warped
-     * to the touch position of the key that activated it.
-     * Set/cleared by sc_fps_mapper_enter_free_cursor / _exit_free_cursor.
-     */
-    /* free_cursor_* fields are used only when state == FREE_CURSOR */
-    bool free_cursor;
-
-    /*
-     * Set to true for one event cycle when the toggle key fires.
-     * The immediately following SDL_EVENT_TEXT_INPUT (which SDL
-     * generates automatically for printable keys like ` ) is
-     * swallowed before it can reach Android and open the keyboard.
-     * Cleared as soon as the first TEXT_INPUT after the keypress
-     * is consumed.
+     * Set when a layer key fires.  SDL generates SDL_EVENT_TEXT_INPUT right
+     * after the KEY_DOWN of a printable key (` for instance); it is
+     * swallowed so the character never reaches Android and opens the
+     * keyboard.  Chords such as Alt+1 usually produce no text, so the flag
+     * is also cleared on the next KEY_UP -- a stale flag must never eat a
+     * character the user types later in Free Mouse mode.
      */
     bool suppress_next_text_input;
 
     /*
-     * Tracks whether the free-cursor virtual finger is currently pressed.
-     * Set on MOUSE_BUTTON_DOWN, cleared on MOUSE_BUTTON_UP / mode exit.
-     * Needed so MOUSE_MOTION can send ACTION_MOVE to follow the cursor.
-     */
-    bool  free_cursor_down;
-    float free_cursor_x;    /* last sent position in frame pixels */
-    float free_cursor_y;
-
-    /*
      * Cached window-to-frame scale factors, updated on SDL_EVENT_WINDOW_RESIZED
-     * and at init time.  Used by free-cursor motion so SDL_GetWindowSize is
-     * never called in the hot MOUSE_MOTION path.
+     * and at init time.
      */
     float win_scale_x;
     float win_scale_y;
 
     /*
-     * Optional callback invoked when FPS mode is disabled.
-     * Used by Phase-2 to release the movement joystick touch so it doesn't
-     * stick when the user toggles off.  Set via sc_fps_mapper_set_disable_cb.
+     * Optional callback invoked whenever mapping-owned input state is torn
+     * down (disable, free-cursor entry, layer switch, profile reload), for
+     * dependents that are not registered as peers.  The built-in mappers are
+     * all peers and are cleaned up directly.  Set via
+     * sc_fps_mapper_set_disable_cb.
      */
     void (*on_disable)(void *userdata);
     void *on_disable_userdata;
 };
 
+/**
+ * Initialise the mapper.  Allocates the per-layer table: @p layers is
+ * copied (NULL = the built-in layers with their default keys).
+ *
+ * OWNERSHIP: the caller must pass a struct whose `layers` pointer is either
+ * NULL or already released with sc_fps_mapper_destroy() -- init does not
+ * free a previous table (the struct may hold uninitialised memory on first
+ * use).  Pair every init with a destroy.
+ */
 void
 sc_fps_mapper_init(struct sc_fps_mapper      *fm,
                    struct sc_controller      *controller,
                    struct sc_screen          *screen,
                    const sc_global_settings  *settings,
-                   const sc_cfg_mode_toggle  *toggle,
+                   const sc_layer_list       *layers,
                    bool                       allowed);
+
+/**
+ * Release the per-layer table and leave the mapper with no layers.  Safe on
+ * a struct whose `layers` is NULL, and idempotent.  The mapper must not be
+ * used for event handling afterwards without a new init.
+ */
+void
+sc_fps_mapper_destroy(struct sc_fps_mapper *fm);
 
 /**
  * Register the movement_mapper peer so key events are forwarded to it
@@ -261,18 +300,21 @@ sc_fps_mapper_set_key_cycle_peer(struct sc_fps_mapper       *fm,
                                  struct sc_key_cycle_mapper *peer);
 
 /**
- * Enter free-cursor mode: suspend camera, show cursor warped to (win_x, win_y)
- * in window pixel coordinates.  win_x/win_y should be the touch pos scaled to
- * the window size so the cursor appears exactly where the finger lands.
- * No-op if already in free-cursor mode.
+ * The "freeCursor": "enter" role of a touch mapping: go to Free Mouse mode
+ * (the cursor is released) and warp it to (win_x, win_y) in window pixels.
+ * Like any switch to Free Mouse this releases everything the layer had
+ * pressed, so the mapping's own touch becomes a tap.  Use a layer key (or
+ * the fps key) to come back.  No-op unless a layer is active.
  */
 void
 sc_fps_mapper_enter_free_cursor(struct sc_fps_mapper *fm,
                                 int win_x, int win_y);
 
 /**
- * Exit free-cursor mode: hide cursor, resume camera.
- * No-op if not in free-cursor mode.
+ * The "freeCursor": "exit" role of a touch mapping.  Such a mapping is only
+ * live while a layer is active, i.e. when the cursor is already captured,
+ * so there is nothing to exit and this does nothing.  Kept so existing
+ * configs keep loading.
  */
 void
 sc_fps_mapper_exit_free_cursor(struct sc_fps_mapper *fm);
@@ -286,6 +328,63 @@ void
 sc_fps_mapper_set_disable_cb(struct sc_fps_mapper *fm,
                              void (*cb)(void *userdata),
                              void *userdata);
+
+/**
+ * Declare the movement mapping of one layer.
+ *
+ *   cfg != NULL           the layer's (single) movement mapping; copied
+ *   cfg == NULL, defaults the layer uses the compiled-in default movement
+ *   cfg == NULL, !defaults the layer has NO movement mapping (empty)
+ *
+ * Requires the movement peer to be set.  If @p layer is the active layer the
+ * movement mapper is reconfigured immediately.
+ */
+void
+sc_fps_mapper_set_layer_movement(struct sc_fps_mapper  *fm,
+                                 sc_mapping_layer        layer,
+                                 const sc_cfg_movement *cfg,
+                                 bool                   defaults);
+
+/**
+ * Make @p layer the one active layer.  From FREE_MOUSE this captures the
+ * mouse and starts the camera; from another layer it switches directly.
+ *
+ * Everything the previous state had pressed (touch fingers, key-cycle
+ * finger, open radial menus, joystick finger and held-key bitmask) is
+ * released first, and only then is the new layer published.  Returns false
+ * and does nothing if @p layer is unknown or already the active layer.
+ * Must be called from the event-handling thread (or with the input
+ * manager's profile mutex held).
+ */
+bool
+sc_fps_mapper_activate_layer(struct sc_fps_mapper *fm,
+                             sc_mapping_layer      layer);
+
+/**
+ * Enter Free Mouse mode: no layer active, mouse released, events pass to
+ * scrcpy.  Runs the complete cleanup (all mapping inputs, camera finger).
+ * No-op if already in Free Mouse mode.
+ */
+void
+sc_fps_mapper_enter_free_mouse(struct sc_fps_mapper *fm);
+
+/**
+ * What pressing @p layer's activation key does -- the toggle:
+ *   layer is the active one  -> Free Mouse mode
+ *   anything else            -> that layer becomes active
+ * Returns true if the state changed.
+ */
+bool
+sc_fps_mapper_toggle_layer(struct sc_fps_mapper *fm, sc_mapping_layer layer);
+
+/**
+ * Release all input state owned by the mapping layer without changing the
+ * active layer or the session state.  Idempotent; emits a touch-up only for
+ * fingers a mapper itself has put down.  Used by profile reload.
+ * Does not touch the camera finger.
+ */
+void
+sc_fps_mapper_release_all_inputs(struct sc_fps_mapper *fm);
 
 /**
  * Called from sc_input_manager_handle_event for every SDL event.

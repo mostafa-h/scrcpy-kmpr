@@ -98,7 +98,14 @@ struct sc_movement_mapper {
     SDL_Keycode key_right;
     SDL_Keycode key_sprint;
 
-    sc_mapping_mode mode;  /* only active when fps_mapper->active_mode matches */
+    sc_mapping_layer layer;  /* only active when fps_mapper->active_layer matches */
+
+    /*
+     * false while the active layer has no movement mapping: the mapper then
+     * ignores every event (WASD etc. fall through to the layer's other
+     * mappings).  Changed only via configure() / clear().
+     */
+    bool configured;
 
     unsigned key_state;   /* OR of SC_MOVE_KEY_* bits currently held */
     bool     touch_down;  /* is the movement finger currently pressed? */
@@ -120,6 +127,27 @@ sc_movement_mapper_init(struct sc_movement_mapper  *mm,
                         const sc_cfg_movement      *cfg);
 
 /**
+ * (Re)load geometry and key bindings into the SAME mapper instance.
+ *
+ * Used when the active layer changes: each layer has at most one movement
+ * mapping and the single mapper is pointed at the active layer's one.  Any
+ * finger / held key from the previous configuration is released first, so
+ * calling this never leaves stale state behind.
+ *
+ * @p cfg == NULL loads the compiled-in defaults (FPS layout).
+ */
+void
+sc_movement_mapper_configure(struct sc_movement_mapper *mm,
+                             const sc_cfg_movement     *cfg);
+
+/**
+ * The active layer has no movement mapping: release everything and make the
+ * mapper inert until the next configure().
+ */
+void
+sc_movement_mapper_clear(struct sc_movement_mapper *mm);
+
+/**
  * Feed every SDL event through this function before normal scrcpy handling.
  * Returns true if the event was consumed.
  */
@@ -133,5 +161,21 @@ sc_movement_mapper_handle_event(struct sc_movement_mapper *mm,
  */
 void
 sc_movement_mapper_release(struct sc_movement_mapper *mm);
+
+/**
+ * Full teardown of the mapper's input state: lifts the joystick finger (if
+ * it is down) AND clears the held-key bitmask.
+ *
+ * Use this instead of sc_movement_mapper_release() whenever the mapper stops
+ * receiving key events (layer switch, mapping disabled, free-cursor).  If
+ * the key bitmask were kept, a key held across the switch would stay
+ * "pressed" forever: its KEY_UP is no longer delivered, and on return the
+ * next KEY_DOWN would not register as a direction change, leaving the
+ * joystick dead until the key is released and pressed again.
+ *
+ * Idempotent: emits a touch-up only if the joystick finger is actually down.
+ */
+void
+sc_movement_mapper_reset(struct sc_movement_mapper *mm);
 
 #endif /* SC_MOVEMENT_MAPPER_H */

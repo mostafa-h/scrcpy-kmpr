@@ -35,9 +35,9 @@ else
     then
         # -static-libgcc to avoid missing libgcc_s_dw2-1.dll
         # -static to avoid dynamic dependency to zlib
-        export CFLAGS='-static-libgcc -static'
+        export CFLAGS='-static-libgcc'
         export CXXFLAGS="$CFLAGS"
-        export LDFLAGS='-static-libgcc -static'
+        export LDFLAGS='-static-libgcc'
     elif [[ "$HOST" == "macos" ]]
     then
         export PKG_CONFIG_PATH="/opt/homebrew/opt/zlib/lib/pkgconfig"

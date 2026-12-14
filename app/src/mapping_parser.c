@@ -600,7 +600,7 @@ parse_layer(const sc_mapping_config *cfg, const cJSON *jobj, int idx) {
  * default; any other valid name adds a layer (up to SC_MAX_USER_LAYERS).
  *
  * A layer without a "key" is allowed but cannot be activated (it logs a
- * warning).
+ * warning).  An entry may also carry "camera": false (see mapping_config.h).
  */
 static void
 parse_layers(const cJSON *jlayers, sc_mapping_config *cfg) {
@@ -645,6 +645,20 @@ parse_layers(const cJSON *jlayers, sc_mapping_config *cfg) {
             }
         }
 
+        /* Optional "camera": false turns mouse look off for this layer.
+         * Anything but a JSON boolean is ignored with a warning. */
+        bool camera = true;
+        const cJSON *jcam = cJSON_GetObjectItemCaseSensitive(je, "camera");
+        if (jcam) {
+            if (cJSON_IsBool(jcam)) {
+                camera = cJSON_IsTrue(jcam);
+            } else {
+                LOGW("[mapping_parser] layers[%d] (\"%s\"): \"camera\" must "
+                     "be true or false -- ignored, the camera stays on",
+                     i, name);
+            }
+        }
+
         /* Was this layer already declared by an earlier entry of this
          * array?  (A built-in that is merely being configured for the first
          * time has not been declared yet.) */
@@ -660,6 +674,10 @@ parse_layers(const cJSON *jlayers, sc_mapping_config *cfg) {
                  i, name, (unsigned) SC_MAX_USER_LAYERS);
             continue;
         }
+        /* A re-declaration replaces the earlier one completely, so an
+         * omitted "camera" means "on" again, not "whatever it was". */
+        cfg->layers.items[id].camera = camera;
+
         if (redeclared) {
             LOGW("[mapping_parser] layers[%d]: layer \"%s\" is declared more "
                  "than once; the later declaration replaces the earlier", i,

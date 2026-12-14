@@ -65,6 +65,14 @@
  *   unique: declaring a name twice replaces the first declaration.
  *   An entry replaces the layer's default key.
  *
+ *   An entry may also carry  "camera": false  (default true).  A layer with
+ *   the camera off does not capture the mouse: the cursor stays visible and
+ *   moves normally, clicks and wheel that the layer does not map go to
+ *   scrcpy as ordinary clicks and scrolling, and no camera finger is put
+ *   down.  The layer's other mappings (keys, mapped clicks) work as usual.
+ *   The camera settings in "settings" are global and apply only to layers
+ *   whose camera is on.  A non-boolean value is ignored with a warning.
+ *
  *   Every layer key is a TOGGLE, and the application is always in exactly
  *   one of two kinds of state: one layer active, or Free Mouse mode (no
  *   layer active: normal mouse and keyboard behaviour, nothing mapped).

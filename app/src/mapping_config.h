@@ -146,6 +146,18 @@ typedef struct {
  *         { "name": "menu",  "key": { "input": "Key_2", "mods": ["Ctrl"] } }
  *       ]
  *
+ *     Optional per-layer setting, on a "layers" entry:
+ *
+ *       { "name": "inventory", "key": "Tab", "camera": false }
+ *
+ *     "camera": true (the default) -- while the layer is active the mouse is
+ *     captured and its movement drives the camera.  "camera": false -- the
+ *     layer has NO camera: the mouse is not captured, the cursor stays
+ *     visible and moves normally, and clicks / wheel that the layer does not
+ *     map go to scrcpy as ordinary clicks and scrolling.  The camera
+ *     settings (anchor, sensitivity, radius) are global and only matter to
+ *     layers with the camera on.
+ *
  *     JSON field on a mapping:  "layer": "<layer name>"
  *     Omitting the field is equivalent to "fps".
  *
@@ -202,6 +214,10 @@ typedef struct {
     bool                key_set;   /* false: the layer has no activation key */
     bool                declared;  /* set by a "layers" entry in the config;
                                     * false = still the built-in default    */
+    bool                camera;    /* mouse look: true (default) = the mouse
+                                    * is captured and drives the camera;
+                                    * false = cursor free, mouse moves
+                                    * normally (see fps_mapper.h)            */
 } sc_cfg_layer;
 
 /**

@@ -20,6 +20,12 @@ then
     exit 1
 fi
 
+if [[ -f "$BUILDDIR/app/scrcpy.exe" ]]; then
+    SCRCPY_EXE="$BUILDDIR/app/scrcpy.exe"
+else
+    SCRCPY_EXE="$BUILDDIR/app/scrcpy"
+fi
+
 SCRCPY_ICON_DIR="app/data" \
 SCRCPY_SERVER_PATH="$BUILDDIR/server/scrcpy-server" \
-"$BUILDDIR/app/scrcpy" "$@"
+"$SCRCPY_EXE" "$@"

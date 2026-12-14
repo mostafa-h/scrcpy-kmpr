@@ -96,8 +96,11 @@ struct sc_key_cycle_mapper;
  *                in the layer list, has no name, key or mappings, and
  *                active_layer holds SC_MAPPING_LAYER_NONE while it lasts.
  *
- *   ACTIVE     — exactly one mapping layer (active_layer) is live: mouse
- *                captured, camera running, that layer's mappings firing.
+ *   ACTIVE     — exactly one mapping layer (active_layer) is live and its
+ *                mappings fire.  If the layer has its camera on (the
+ *                default) the mouse is also captured and drives the camera;
+ *                if the layer has "camera": false the mouse is NOT captured:
+ *                the cursor is visible and moves normally.
  *
  * Every layer's activation key is a TOGGLE:
  *
@@ -127,6 +130,12 @@ struct sc_fps_layer {
     sc_input_descriptor key;        /* activation key; valid if key_set   */
     bool                key_set;
     bool                key_held;   /* key DOWN seen, matching UP not yet */
+
+    /* Mouse look.  true: while this layer is active the mouse is captured
+     * and drives the camera.  false: no camera -- the cursor is free and
+     * mouse motion passes to scrcpy; clicks/wheel the layer maps still fire
+     * its mappings, unmapped ones pass through as ordinary clicks/scrolls. */
+    bool                camera;
 
     /* The layer's (single) movement mapping.  The one movement_peer is
      * pointed at the active layer's entry on every layer switch. */

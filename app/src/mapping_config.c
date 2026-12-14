@@ -144,6 +144,7 @@ sc_layer_list_init_defaults(sc_layer_list *layers) {
     fps.key.type    = SC_INPUT_TYPE_KEY;
     fps.key.keycode = SC_DEFAULT_FPS_LAYER_KEYCODE;
     fps.key_set     = true;
+    fps.camera      = true;
 
     /* Index 1: "drive", reachable with its default key until a "layers"
      * entry in the config replaces it. */
@@ -153,6 +154,7 @@ sc_layer_list_init_defaults(sc_layer_list *layers) {
     drive.key.type    = SC_INPUT_TYPE_KEY;
     drive.key.keycode = SC_DEFAULT_DRIVE_LAYER_KEYCODE;
     drive.key_set     = true;
+    drive.camera      = true;
 
     /* Append in id order; the ids are a fixed part of the format */
     sc_cfg_layer *builtin[SC_BUILTIN_LAYER_COUNT];
@@ -224,6 +226,7 @@ sc_layer_list_define(sc_layer_list *layers, const char *name,
         sc_cfg_layer fresh;
         memset(&fresh, 0, sizeof fresh);
         layer_set_name(&fresh, name);
+        fresh.camera = true;       /* camera on unless the config says off */
         SC_LIST_APPEND(layers, &fresh, sc_cfg_layer);   /* false on OOM */
         idx = (int) layers->count - 1;
     }

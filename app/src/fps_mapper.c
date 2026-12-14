@@ -309,16 +309,22 @@ fps_mapper_layer_has_camera(const struct sc_fps_mapper *fm) {
  *               visible and moves normally.  Idempotent.
  */
 static void
-fps_mapper_capture_mouse(struct sc_fps_mapper *fm) {
-    /* Refresh window scale cache */
-    int ww = 0, wh = 0;
-    SDL_GetWindowSize(fm->screen->window, &ww, &wh);
-    if (ww > 0) fm->win_scale_x = (float)fm->screen->frame_size.width  / ww;
-    if (wh > 0) fm->win_scale_y = (float)fm->screen->frame_size.height / wh;
+fps_mapper_apply_camera_mode(struct sc_fps_mapper *fm) {
+    if (fps_mapper_layer_has_camera(fm)) {
+        if (!fm->touch_down) {
+            /* Refresh window scale cache */
+            int ww = 0, wh = 0;
+            SDL_GetWindowSize(fm->screen->window, &ww, &wh);
+            if (ww > 0) fm->win_scale_x = (float)fm->screen->frame_size.width  / ww;
+            if (wh > 0) fm->win_scale_y = (float)fm->screen->frame_size.height / wh;
 
-    fm->state = SC_FPS_STATE_ACTIVE;
-    SDL_SetWindowRelativeMouseMode(fm->screen->window, true);
-    start_touch_at_anchor(fm);
+            SDL_SetWindowRelativeMouseMode(fm->screen->window, true);
+            start_touch_at_anchor(fm);
+        }
+    } else {
+        release_touch(fm);                  /* no-op if no camera finger */
+        SDL_SetWindowRelativeMouseMode(fm->screen->window, false);
+    }
 }
 
 bool
@@ -348,10 +354,10 @@ sc_fps_mapper_activate_layer(struct sc_fps_mapper *fm,
     fm->active_layer = layer;
     fps_mapper_apply_layer_movement(fm);
 
-    /* 3. Coming from Free Mouse the mouse is not captured yet */
-    if (fm->state != SC_FPS_STATE_ACTIVE) {
-        fps_mapper_capture_mouse(fm);
-    }
+    /* 3. A layer is now active; capture the mouse (or free it) as this
+     *    layer's "camera" setting says */
+    fm->state = SC_FPS_STATE_ACTIVE;
+    fps_mapper_apply_camera_mode(fm);
     return true;
 }
 
@@ -497,14 +503,17 @@ sc_fps_mapper_init(struct sc_fps_mapper      *fm,
         fm->layers[i].key      = layers->items[i].key;
         fm->layers[i].key_set  = layers->items[i].key_set;
         fm->layers[i].key_held = false;
+        fm->layers[i].camera   = layers->items[i].camera;
         if (fm->layers[i].key_set) {
-            LOGI("[fps_mapper] layer %u \"%s\": key 0x%x, required mods 0x%x",
+            LOGI("[fps_mapper] layer %u \"%s\": key 0x%x, required mods 0x%x%s",
                  i, fm->layers[i].name,
                  (unsigned) fm->layers[i].key.keycode,
-                 (unsigned) fm->layers[i].key.required_mods);
+                 (unsigned) fm->layers[i].key.required_mods,
+                 fm->layers[i].camera ? "" : ", camera OFF (free cursor)");
         } else {
-            LOGI("[fps_mapper] layer %u \"%s\": no activation key",
-                 i, fm->layers[i].name);
+            LOGI("[fps_mapper] layer %u \"%s\": no activation key%s",
+                 i, fm->layers[i].name,
+                 fm->layers[i].camera ? "" : ", camera OFF (free cursor)");
         }
     }
 
@@ -680,6 +689,12 @@ sc_fps_mapper_handle_event(struct sc_fps_mapper *fm, const SDL_Event *event) {
              * a single accumulated delta keeps at most one MOVE message per
              * batch of queued motion.
              */
+            /* A layer with "camera": false has no camera: the cursor is free
+             * and the motion belongs to scrcpy (hover, drag, ...) */
+            if (!fps_mapper_layer_has_camera(fm)) {
+                return false;
+            }
+
             Sint32 total_xrel = event->motion.xrel;
             Sint32 total_yrel = event->motion.yrel;
             Uint32 motion_window_id = event->motion.windowID;
@@ -777,16 +792,22 @@ sc_fps_mapper_handle_event(struct sc_fps_mapper *fm, const SDL_Event *event) {
             }
 
             /* touch_mapper filters per-slot by layer internally. */
-            if (fm->touch_peer) {
-                sc_touch_mapper_handle_event(fm->touch_peer, event);
-            }
-            return true;
+            /* Decide BEFORE dispatching: a mapping with the "enter free
+             * cursor" role may switch to Free Mouse during this very event */
+            bool captured = fps_mapper_layer_has_camera(fm);
+            bool mapped = fm->touch_peer
+                && sc_touch_mapper_handle_event(fm->touch_peer, event);
+            /* Camera on: the mouse is captured, every click is ours.
+             * Camera off: only clicks the layer maps are ours (and their
+             * release); the rest are ordinary clicks for scrcpy. */
+            return captured || mapped;
         }
 
         case SDL_EVENT_MOUSE_WHEEL: {
             if (fm->state == SC_FPS_STATE_FREE_MOUSE) {
                 return false;   /* normal scrolling: scrcpy handles it */
             }
+            bool captured = fps_mapper_layer_has_camera(fm);
             bool wheel_consumed = false;
             /* WheelUp/WheelDown CZN_TOUCH mappings take precedence */
             if (fm->state == SC_FPS_STATE_ACTIVE && fm->touch_peer) {
@@ -795,9 +816,12 @@ sc_fps_mapper_handle_event(struct sc_fps_mapper *fm, const SDL_Event *event) {
             }
             if (!wheel_consumed && fm->state == SC_FPS_STATE_ACTIVE
                     && fm->key_cycle_peer) {
-                sc_key_cycle_mapper_handle_event(fm->key_cycle_peer, event);
+                wheel_consumed =
+                    sc_key_cycle_mapper_handle_event(fm->key_cycle_peer, event);
             }
-            return true;   /* a layer is active: the wheel never reaches scrcpy */
+            /* Camera on: the wheel never reaches scrcpy.  Camera off: only
+             * a wheel the layer maps is ours; otherwise it scrolls normally. */
+            return captured || wheel_consumed;
         }
 
         /* ----------------------------------------------------------------
